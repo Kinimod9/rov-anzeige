@@ -1,0 +1,5 @@
+# Access to /dev/uinput for the group "input".
+# Needed for the virtual gamepad created by tastatur_pad.py.
+# static_node also applies the rights while uinput is a module that has not
+# been loaded yet; it is harmless where uinput is built into the kernel.
+KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"

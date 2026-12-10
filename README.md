@@ -1,111 +1,214 @@
-# rov-steuerung
+# rov-anzeige
 
-**Drive a BlueROV2 with the keyboard in Blue Robotics Cockpit – no gamepad needed, nothing
-to change in Cockpit.**
+**A topside panel for a BlueROV2 next to Blue Robotics Cockpit: the vehicle state at a glance,
+arm/disarm with a pre-arm check, a clean shutdown that tells you when to unplug the battery –
+plus keyboard driving and a translator for a Bluetooth gamepad.**
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)
 ![Python 3](https://img.shields.io/badge/python-3-blue.svg)
 ![GTK 4](https://img.shields.io/badge/GTK-4-4a86cf.svg)
 
-`tastatur_pad.py` creates a **virtual Xbox 360 gamepad** through the Linux kernel
-(`uinput`) and moves its sticks, triggers and buttons from the keyboard. Cockpit sees an
-ordinary gamepad and uses its normal joystick mapping.
+*"Anzeige" is German for "display". The window texts are German; a translation of every text you
+need is given below.*
 
 > [!WARNING]
-> **This program moves a real vehicle.** It was written for one particular ROV and has
-> only been tested there. Read the [safety notes](#safety-notes) before you use it.
+> **These programs arm, disarm and shut down a real vehicle and can move it.** They were written
+> for one particular ROV (see [Tested with](#tested-with)). Read the [safety notes](#safety-notes)
+> before you use them.
 
 ## Contents
 
-- [Features](#features)
-- [How it works](#how-it-works)
+- [What is in here](#what-is-in-here)
+- [How it fits together](#how-it-fits-together)
 - [Quick start](#quick-start)
-- [Key bindings](#key-bindings)
-- [The driving window](#the-driving-window)
+- [The display window](#the-display-window)
+- [Pre-arm check](#pre-arm-check)
+- [Keyboard control](#keyboard-control)
+- [Bluetooth gamepad translator](#bluetooth-gamepad-translator)
 - [Safety notes](#safety-notes)
 - [Troubleshooting](#troubleshooting)
 - [Tested with](#tested-with)
-- [Roadmap](#roadmap)
+- [Files](#files)
 - [About](#about)
 
-## Features
+## What is in here
 
-- 🎮 **Everything for driving:** four driving axes, arm/disarm, driving modes, gripper,
-  lights, ArduSub gain, camera tilt and camera centre.
-- 🐢 **Smooth and limited:** keys ramp the axes up (1.5 s to full deflection) and back down
-  quickly (0.3 s); three speed levels (30 / 60 / 100 %), always starting at 30 %.
-- 🛑 **Stops reliably:** emergency stop on the space bar, dead man's switch when the window
-  loses the focus, neutral before the pad is removed – also after an unexpected error.
-- 🔒 **One pad at a time:** a shared lock prevents a second virtual pad from this project.
-- 🧩 **No changes to Cockpit**, no Python packages beyond GTK; `uinput` is driven with the
-  standard library only.
+| Part | What it does |
+|---|---|
+| **Display window** `rov_anzeige_fenster.py` | Six large tiles (state, battery, leak, depth/mode, control input, Pi temperature), one arm/disarm button with a pre-arm check, shutdown/reboot of the vehicle with a battery reminder, buttons to start the gamepad translator or the keyboard control, details and network status, the last message from the vehicle. |
+| **Pre-arm check** `vor_dem_armieren` | Read-only check before arming: do driving commands arrive at the right rate, is the vertical axis at rest (z = 500, not 0), is the joystick mapping sane. The arm button only arms after this check passed. |
+| **Keyboard control** `tastatur_pad.py` | Drives the ROV from the keyboard through a virtual Xbox 360 gamepad (`uinput`); Cockpit sees an ordinary gamepad. |
+| **Gamepad translator** `controller_bruecke.py` | Makes a cheap Bluetooth gamepad (it reports as `1949:0402`) usable in Cockpit by translating it to the same virtual Xbox 360 gamepad, with neutral output on radio loss. |
 
-## How it works
+## How it fits together
 
 ```mermaid
 flowchart LR
-    K["Keyboard"] --> T["tastatur_pad.py<br/>driving window"]
-    T -->|uinput| P["virtual Xbox 360 pad<br/>045e:028e"]
+    G["Bluetooth gamepad"] --> B["controller_bruecke.py"]
+    K["Keyboard"] --> T["tastatur_pad.py"]
+    B -->|uinput| P["virtual Xbox 360 pad"]
+    T -->|uinput| P
     P -->|SDL| C["Blue Robotics Cockpit"]
-    C -->|"MAVLink<br/>MANUAL_CONTROL"| A["ArduSub<br/>on the ROV"]
+    C -->|"MAVLink MANUAL_CONTROL"| A["ArduSub on the ROV"]
+    W["rov_anzeige_fenster.py<br/>display window"] -->|"reads (HTTP GET)"| M["BlueOS / mavlink2rest"]
+    W -->|"on click: arm/disarm, shutdown"| M
+    M --- A
 ```
 
-- In the AppImage, Cockpit reads gamepads through SDL, and SDL reads `/dev/input/event*`
-  directly from the kernel. The keyboard window may therefore have the focus while Cockpit
-  stays visible next to it and still receives the axes. (Checked in the code of
-  Cockpit 1.18.4; driving also works with Cockpit 1.19.0.)
-- The virtual pad reports itself as `045e:028e` ("Microsoft X-Box 360 pad"), so SDL opens it
-  as a game controller with the standard Xbox 360 layout.
-- Cockpit's joystick calibration (dead zone) also applies to the virtual pad. On the
-  author's setup the dead zone is switched off, so the speed levels arrive at the vehicle
-  exactly as 300 / 600 / 1000.
+- The display window reads the vehicle through BlueOS (`mavlink2rest`, system information) about
+  once per second and pings the two sonars. It only **writes** when you click: arm/disarm
+  commands (`MAV_CMD_COMPONENT_ARM_DISARM`; one for arming, up to three for disarming) or one
+  shutdown/reboot request to BlueOS.
+- Keyboard control and gamepad translator create the **same** virtual pad; a shared lock makes
+  sure only one of them runs.
 
 ## Quick start
 
-**Requirements:** Linux with `uinput`, Python 3, GTK 4 for Python (`python3-gi`,
-`gir1.2-gtk-4.0`), `sg` (on Ubuntu from the package `util-linux-extra`, normally
-installed), Blue Robotics Cockpit and ArduSub (see [Tested with](#tested-with)).
+**Requirements:** Linux, Python 3, GTK **4.12 or newer** for Python (`python3-gi`,
+`gir1.2-gtk-4.0`), pyserial (`python3-serial`, imported by `rov_anzeige.py`), `sg` (on Ubuntu from
+`util-linux-extra`, normally installed), BlueOS with ArduSub on the vehicle at `192.168.2.2` (the
+BlueOS default), Blue Robotics Cockpit on the same computer.
 
 1. **Install the packages** (Debian/Ubuntu):
 
    ```sh
-   sudo apt install python3-gi gir1.2-gtk-4.0
+   sudo apt install python3-gi gir1.2-gtk-4.0 python3-serial
    ```
 
-2. **Allow access to `/dev/uinput`:** install the udev rule from this repository and add
-   yourself to the group `input`, then **reboot once**, so that the rule is applied and the
-   new group membership is active.
+2. **Start the display window:**
+
+   ```sh
+   python3 rov_anzeige_fenster.py
+   ```
+
+   `python3 rov_anzeige_fenster.py --text` reads the vehicle (twice, about a second apart) and
+   prints the tiles and pages in the terminal instead.
+
+   **Before you use the arm button, read [Pre-arm check](#pre-arm-check):** out of the box the
+   check expects the author's gripper mapping and will refuse to arm on other setups.
+
+3. **For keyboard control or the gamepad translator** (optional): allow access to
+   `/dev/uinput` and add yourself to the group `input`, then **reboot once**:
 
    ```sh
    sudo cp 99-uinput.rules /etc/udev/rules.d/
    sudo usermod -aG input "$USER"
    ```
 
-   *Note:* members of the group `input` can read all input devices, including the
-   keyboard, and through `/dev/uinput` they can create virtual keyboards and mice. Only do
-   this on a computer that you use for the ROV.
+   *Note:* members of the group `input` can read all input devices, including the keyboard,
+   and can create virtual keyboards and mice. Only do this on a computer that you use for the ROV.
 
-3. **Check the setup:**
+4. **For the gamepad translator** (optional): start Cockpit with
+   `SDL_GAMECONTROLLER_IGNORE_DEVICES=0x1949/0x0402` so that Cockpit does not also read the raw
+   gamepad, and install the Bluetooth rule from [`bluetooth/`](bluetooth/) (see
+   [below](#bluetooth-gamepad-translator)).
 
-   ```sh
-   python3 tastatur_pad.py --info
-   ```
+The buttons in the display window start `start_controller.sh` and `start_keyboard.sh` from the
+same folder.
 
-4. **Start it:** `./start_keyboard.sh` (or `sg input -c 'python3 tastatur_pad.py'`).
-   Start it **before** you expect anything from Cockpit – Cockpit picks up the new pad by
-   itself, there is no need to restart Cockpit. Click into the driving window: it must have
-   the keyboard focus.
+## The display window
 
-More options: `python3 tastatur_pad.py --test` creates the device, shows its nodes and
-removes it again (with Cockpit running, wait a few seconds before you start the keyboard
-control afterwards). `--test --sweep` additionally sweeps one axis slowly and
-**moves the ROV if it is armed**. The start script itself takes no options.
+From top to bottom:
 
-## Key bindings
+| Area | Content |
+|---|---|
+| Banner (only when needed) | red **KEINE DATEN - BILD ALT** (no new data for 4 s – picture is old); red **JETZT AKKU ABZIEHEN** (unplug the battery now); orange while shutting down or rebooting; green **Sonare still** (sonars silent – battery is most likely off) |
+| Clock bar | blue, or red **ARMIERT** (armed) |
+| Six tiles | **ZUSTAND** state · **AKKU** battery (green from 15.2 V, yellow from 14.4 V, red below; 4S battery) · **LECK** leak · **TIEFE / MODUS** depth and flight mode · **STEUERUNG** control input · **PI-TEMPERATUR** Raspberry Pi temperature (yellow from 70 °C, red from 80 °C) |
+| Arm button | **ARMIEREN** (arm) or red **DISARM**, with a status line next to it |
+| Tool buttons | **ROV herunterfahren …** (shut down the ROV) · **Controller starten/beenden** (start/stop the gamepad translator) · **Tastatursteuerung starten** (start keyboard control) |
+| Details / Netz | pressures and temperatures inside and in the water, attitude, heading, climb rate, ArduSub uptime · response time, sonars, Pi load, heartbeat – without anything that the tiles already show |
+| Last line | **Letzte ROV-Meldung** – the last STATUSTEXT from the vehicle with the time it arrived |
 
-The keys follow the active keyboard layout; the program was made on a German QWERTZ
-keyboard.
+**STEUERUNG (control input)** tells you whether driving commands really reach the vehicle:
+it measures how many `MANUAL_CONTROL` messages from Cockpit arrive per second.
+
+| Tile text | Meaning |
+|---|---|
+| **kommt an (25/s)** green | commands arrive, about 25 per second |
+| **KEINE BEFEHLE** orange | no commands – gamepad off, or Cockpit has switched its joystick forwarding off (move a stick or click the gamepad icon in Cockpit) |
+| **z = 0 – NICHT ARMIEREN** red | disarmed and the vertical axis reads 0 = **full thrust down**. Do not arm; check the joystick mapping in Cockpit. |
+
+**Arm button.** The label always comes from the state read from the vehicle, never from the
+last click.
+
+- Disarmed: **ARMIEREN**. A click first runs the [pre-arm check](#pre-arm-check). Only if it
+  passes, a dialog asks "Jetzt armieren?" (arm now?) with **Nein** (no) preselected. Only
+  **Ja, armieren** sends one arm command – **without** force, so ArduSub runs its own pre-arm
+  checks. If ArduSub refuses, its reason is shown next to the button. A passed check is valid
+  for 60 s. Without fresh data the button is disabled.
+- Armed: red **DISARM**. One click, no dialog. If the vehicle does not report "disarmed" within
+  1.5 s, the command is sent again; the third attempt uses force. DISARM stays clickable even
+  when the data is old.
+
+**Shutdown.** **ROV herunterfahren …** is only clickable when the vehicle reports fresh data
+and is not armed. A dialog offers **Abbrechen** (cancel, preselected), **Neustart** (reboot) and
+**Herunterfahren** (shut down) and shows the battery voltage. Then:
+
+1. orange "fährt herunter" (shutting down) until the Raspberry Pi no longer answers (up to 90 s);
+2. red **JETZT AKKU ABZIEHEN** – the Pi is off, but sonars, lights and electronics still draw
+   current from the battery. The window keeps pinging the two sonars;
+3. green **Sonare still** once the sonars have been silent for 10 s – the battery is most likely
+   unplugged. A reboot instead waits until the vehicle answers again (up to 150 s).
+
+The same red reminder appears without a shutdown whenever the Pi cannot be reached but the
+sonars still answer and the window has seen the vehicle before ("PI NICHT ERREICHBAR – ABER DER
+AKKU HÄNGT NOCH DRAN"). Right after power-on, when the sonars are up before the Pi, it only shows
+an orange "startet das ROV gerade?" (is the ROV still booting?).
+
+**Tool buttons.** They start the programs of this repository in their own session (they keep
+running when the window is closed). Gamepad translator and keyboard control are never offered at
+the same time: while one runs, the button of the other is disabled. After a click a button is
+locked for 3 s, so a double click cannot start and stop the translator.
+
+**All buttons in the window are mouse-only.** They cannot take the keyboard focus, so the space
+bar or Enter – for example while driving with the keyboard control – can never press a button in
+this window. (The two confirmation dialogs can be answered with the keyboard; their preselected
+answers are **Nein** and **Abbrechen**.)
+
+The tile and page logic comes from `rov_anzeige.py`, which was first written for a small
+Nextion touch display on an Arduino bridge and is reused unchanged here.
+
+Addresses used (BlueOS defaults of the author's setup): vehicle `192.168.2.2` and sonars
+`192.168.2.92` / `192.168.2.93` in `rov_anzeige.py` (`BASIS`, `SONARE`); the vehicle address
+again in `vor_dem_armieren` (`BASIS_URL_STANDARD` – the check only reports "ok" for this
+address, and only then does the window arm); Cockpit's MANUAL_CONTROL as system 255, component
+240 in `rov_anzeige_fenster.py` (`MC_URL`). Change all of them together.
+
+## Pre-arm check
+
+`vor_dem_armieren` ("before arming") reads the vehicle through `mavlink2rest` (HTTP GET only)
+and fails if, for example:
+
+- the vehicle is not **disarmed** or not in mode **MANUAL**,
+- `MANUAL_CONTROL` from Cockpit does not arrive at the expected rate (measured from the message
+  counter over at least 2 s, not from timestamps),
+- the axes at rest are not x = 0, y = 0, z = 500, r = 0 (an empty joystick mapping in Cockpit
+  can send z = 0, which is full thrust down),
+- `RC_CHANNELS` on the vehicle does not show the throttle at rest,
+- Cockpit's joystick mapping lacks the axes x/y/z/r or the arm/disarm buttons, or puts an axis on
+  roll (`axis-t`),
+- the gripper buttons 4/5 (LB/RB, regular **and** shift layer) are not mapped as expected.
+
+> [!IMPORTANT]
+> **The gripper check is specific to the author's ROV.** There, an ArduSub Lua script (not part of
+> this repository) limits the gripper, and LB/RB are mapped to **Script 1 / Script 2**
+> (`GREIFER_ERLAUBT = ('skript',)`). With the usual mapping "Actuator 3 min/max momentary" the
+> check always fails and the arm button never arms. Without such a script, set
+> `GREIFER_ERLAUBT = ('aktuator',)` in `vor_dem_armieren` (keep the trailing comma).
+
+Run it on its own with `python3 vor_dem_armieren` (or `./vor_dem_armieren`); `--json` prints the
+result as JSON, `--host` checks another address. On success it writes a small marker file to
+`$XDG_RUNTIME_DIR` that other tools can use to see that the check passed in the last 120 s. The
+display window runs it for you. Output is German: **BESTANDEN** = passed, **VERSAGT** = failed.
+
+## Keyboard control
+
+`tastatur_pad.py` creates a **virtual Xbox 360 gamepad** through the Linux kernel (`uinput`)
+and moves its sticks, triggers and buttons from the keyboard. Start it with `./start_keyboard.sh`
+(or the button in the display window) and click into its window: it only drives while it has the
+keyboard focus. `python3 tastatur_pad.py --info` checks the setup.
 
 **Driving** – only while held
 
@@ -116,12 +219,15 @@ keyboard.
 | <kbd>Q</kbd> / <kbd>E</kbd> | yaw left / right | right stick, X axis |
 | <kbd>R</kbd> / <kbd>F</kbd> | up / down | right stick, Y axis |
 
-**Stopping and speed**
+> [!WARNING]
+> In the keyboard control **<kbd>Enter</kbd> arms the vehicle directly** (and
+> <kbd>Backspace</kbd> disarms) through Cockpit's mapping – **without** the pre-arm check and
+> without a confirmation. If you want every arming to go through the check, arm with the button
+> in the display window instead.
 
-| Keys | Action |
-|---|---|
-| <kbd>Space</kbd> | **emergency stop:** all axes to zero at once, also releases held keys |
-| <kbd>F1</kbd> / <kbd>F2</kbd> / <kbd>F3</kbd> | speed level 30 / 60 / 100 % (it always starts at 30 %) |
+**Stopping and speed:** <kbd>Space</kbd> = emergency stop (all axes to zero at once);
+<kbd>F1</kbd> / <kbd>F2</kbd> / <kbd>F3</kbd> = speed level 30 / 60 / 100 % (it always starts
+at 30 %). Keys ramp the axes up in 1.5 s and back down in 0.3 s.
 
 **Vehicle, gripper, lights and camera** – the gamepad button is numbered as Cockpit counts it
 
@@ -139,102 +245,126 @@ keyboard.
 > [!IMPORTANT]
 > What a gamepad button does on the vehicle is defined by the joystick mapping in Cockpit
 > together with ArduSub's button parameters (`BTNn_FUNCTION`). The "Action" column is the
-> mapping of the author's ROV. **With a different mapping the same key does something
-> else** – for example, <kbd>Enter</kbd> might not be Arm. Check your mapping on
-> Cockpit's joystick page before you use the program, and close that page again before
-> driving.
+> mapping of the author's ROV. **With a different mapping the same key does something else.**
+> Check your mapping on Cockpit's joystick page, and close that page again before driving.
 
 Deliberately not provided: the shift layer (button 0) and "input hold" (right stick press,
-button 11). With the shift layer, the d-pad changes the pitch/roll trim, and ArduSub keeps
-that trim after the key is released; input hold keeps driving commands active in the
-vehicle.
+button 11). With the shift layer the d-pad changes the pitch/roll trim, and ArduSub keeps that
+trim after the key is released; input hold keeps driving commands active in the vehicle.
 
-## The driving window
+The driving window shows the speed level, whether it has the focus (**AKTIV** = active,
+**PAUSE** = no focus, all axes stop), one bar per axis, the gripper state with its run time and
+the key table. Console output is German as well.
 
-The window shows the speed level, whether it has the keyboard focus (**AKTIV** = active,
-**PAUSE** = no focus, all axes stop), one bar per driving axis, the gripper state with its
-run time, and the full key table. The texts in the window and the console output
-(`--info`, `--test`, error messages) are in German – for example "Leertaste = NOT-AUS" means
-"space bar = emergency stop".
+## Bluetooth gamepad translator
+
+The gamepad used here is an STK-7040RG; it reports as "Amazon Fire Game Controller"
+(`1949:0402`) but maps its buttons differently from the original, so Cockpit cannot open it as a
+gamepad: the triggers end up on arm/disarm and the d-pad does not arrive at all. The translator
+finds it **by its device name** (`NAME_PAD = "STK-7040RG"` in `controller_bruecke.py`); for
+another gamepad change that name and check the button codes. `controller_bruecke.py` ("controller
+bridge") reads the gamepad exclusively and forwards everything to the same virtual Xbox 360 pad
+as the keyboard control:
+
+| Gamepad | Forwarded as |
+|---|---|
+| sticks, triggers | sticks, triggers |
+| d-pad up / down, left / right | ArduSub gain up / down, lights dimmer / brighter |
+| LB / RB | gripper close / open, only while held |
+| B / X / Y | MANUAL / DEPTH HOLD / STABILIZE |
+| left stick press | camera centre |
+| Home | Xbox guide button (in Cockpit: lower bar on/off) |
+
+**Not forwarded on purpose:** Back and Start (Start would be arm – arming stays with the mouse),
+A (shift in Cockpit: shift + d-pad changes the trim, which ArduSub keeps) and the right stick
+press (input hold).
+
+**Radio loss.** When the gamepad disappears, the translator sets everything to neutral. To make
+a silent Bluetooth loss show up quickly, the optional rule in [`bluetooth/`](bluetooth/) sets
+the link supervision timeout to 2 s each time the gamepad connects (`hcitool lst … 3200`); the
+translator checks the value after connecting and warns if it is not 2 s. This needs `hcitool`
+(BlueZ; on some distributions only in a "deprecated tools" package). Install:
+
+```sh
+sudo cp bluetooth/99-rov-controller-lsto.rules /etc/udev/rules.d/
+sudo cp bluetooth/rov-bt-lsto@.service /etc/systemd/system/
+sudo udevadm control --reload && sudo systemctl daemon-reload
+```
+
+A Bluetooth stall *without* the device disappearing is not detected: keep the Disarm button in
+reach. Start and stop the translator with `./start_controller.sh` (a toggle) or the button in
+the display window; its log goes to `controller_bruecke.log` in the same folder.
 
 ## Safety notes
 
 > [!CAUTION]
-> **Keyboard OR gamepad, never both.** With two pads, Cockpit takes the values of whichever
-> reported last, and the driving commands jump between them. The program does not start if
-> another program of this project already holds the virtual pad (lock file
-> `$XDG_RUNTIME_DIR/rov_xbox_pad.lock`). A real gamepad is not covered by this lock.
+> **One input at a time.** Keyboard control and gamepad translator share a lock
+> (`$XDG_RUNTIME_DIR/rov_xbox_pad.lock`), so only one of them can create the virtual pad. A
+> second, real gamepad is not covered by this lock: with two pads Cockpit takes the values of
+> whichever reported last.
 
-- **Before arming, check what reaches the vehicle:** MANUAL_CONTROL must arrive about
-  25 times per second, and at rest it must read x = 0, y = 0, z = 500, r = 0. If the
-  joystick mapping in Cockpit is empty, z can arrive as 0 at rest, which is full thrust
-  downwards. Read MANUAL_CONTROL on the vehicle side (for example through BlueOS's
-  MAVLink tools), not on Cockpit's joystick page, which shows raw values. Take the rate
-  from the difference of the message counter over at least 2 seconds, not from timestamps.
-  Check again after every Cockpit update or downgrade: Cockpit syncs the joystick mapping
-  with the vehicle and can change it.
-- **On land use only MANUAL** (<kbd>1</kbd>). DEPTH HOLD and STABILIZE chase a set point
-  that they never reach in air, and the vertical thrusters spin up without any key being
-  pressed. <kbd>2</kbd> and <kbd>3</kbd> sit right above <kbd>Q</kbd> <kbd>W</kbd>
-  <kbd>E</kbd>.
-- **The arrow keys up/down change ArduSub's own gain**, in addition to F1–F3. After each
-  start of ArduSub it is back at `JS_GAIN_DEFAULT`. Check it before driving.
-- **Gripper (Newton Subsea Gripper R1): hold, don't tap.** Repeated short presses drive the
-  motor into the end stop with full stall current every time. The window shows the run
-  time and warns after 3 s.
-- **Stopping:** <kbd>Space</kbd> sets all axes to zero. Closing the window,
-  <kbd>Ctrl</kbd>+<kbd>C</kbd> or `kill` set everything to neutral before the pad is
-  removed. After an unexpected error the program also sets the pad to neutral and removes
-  it, because ArduSub's pilot failsafe does not trigger as long as Cockpit keeps sending
-  the last values. Once the pad is gone, Cockpit stops sending MANUAL_CONTROL, and
-  ArduSub's pilot failsafe acts after `FS_PILOT_TIMEOUT` (on the author's ROV: disarm
-  after 3 s).
-- Keep the Disarm button in Cockpit within reach.
+- **Before arming, check what reaches the vehicle** – the pre-arm check does this; the STEUERUNG
+  tile shows it continuously. z = 0 at rest is full thrust down. Check again after every Cockpit
+  update: Cockpit syncs the joystick mapping with the vehicle and can change it.
+- **On land use only MANUAL.** DEPTH HOLD and STABILIZE chase a set point that they never reach
+  in air, and the thrusters spin up without any input.
+- **Do not shut down or reboot in the water**, and unplug the battery after every shutdown:
+  without the Pi, sonars and electronics keep draining it.
+- **Disarm:** the red DISARM button in the display window or in Cockpit. Both work with the
+  mouse; keep one of them in reach.
+- **Gripper (Newton Subsea Gripper R1): hold, don't tap.** Repeated short presses drive the motor
+  into the end stop with full stall current every time.
 
 ## Troubleshooting
 
 | Problem | What to check |
 |---|---|
-| The program cannot open `/dev/uinput` (`--info` says "Zugriff auf /dev/uinput: NEIN") | Is the udev rule installed, are you in the group `input`, and did you reboot after the setup? Then run `python3 tastatur_pad.py --info` again. |
-| A window says "Tastatursteuerung NICHT gestartet" | Another program already holds the virtual pad – usually a second window of the keyboard control or the Bluetooth translator. Use only one of them. |
-| Keys do nothing, the window shows **PAUSE** | The driving window has lost the keyboard focus. Click into it. |
-| The pad works, but nothing reaches the vehicle | Close Cockpit's joystick settings page (while it is open, Cockpit forwards no joystick input; seen with Cockpit 1.18.4). Do not remove the pad and create it again within 3 seconds: Cockpit then mistakes its own messages for those of a second ground station, switches the joystick forwarding off and shows a warning. |
-| A key does something unexpected | Check the joystick mapping in Cockpit and the `BTNn_FUNCTION` parameters of your vehicle (see [Key bindings](#key-bindings)). |
+| STEUERUNG shows **KEINE BEFEHLE** | Is the gamepad translator or the keyboard control running? After the pad was removed and created again, Cockpit may have switched joystick forwarding off: move a stick or click the gamepad icon in Cockpit. Close Cockpit's joystick settings page. |
+| ARMIEREN says "Vorprüfung NICHT bestanden: …" | The pre-arm check failed; the reason follows the colon. Run `python3 vor_dem_armieren` for the full report. |
+| "ArduSub hat NICHT armiert (…)" | ArduSub refused; the reason in brackets is ArduSub's own (for example a PreArm message). |
+| Shutdown button disabled | It is disabled while the vehicle is armed or no fresh data arrives ("Herunterfahren (erst DISARM)" / "(ROV nicht da)"). |
+| Keyboard control: `--info` says "Zugriff auf /dev/uinput: NEIN" | Is the udev rule installed, are you in the group `input`, did you reboot? |
+| "Tastatursteuerung NICHT gestartet" | Another program already holds the virtual pad – use only one of them. |
 
 ## Tested with
 
-- BlueROV2 (standard, vectored frame) with ArduSub 4.5.7 (on the author's ROV with an
-  additional local patch, unrelated to joystick input, since 2026-11-10).
-- Cockpit 1.18.4 (axes measured end to end on 2026-10-20/21) and Cockpit 1.19.0 (driving
-  keys checked on 2026-11-10) – both with the previous version of the program, which has
-  the same driving loop.
-- This version (new display, camera keys, changed key handling): land test on 2026-11-19
-  with Cockpit 1.19.0, ROV disarmed, values read on the vehicle side. All eight driving keys
-  arrived with the right axis, direction and size (±300 at 30 %, z = 650 / 350) and went
-  back to rest on release; camera tilt up/down (also checked in the camera image) and
-  centre, lights dimmer/brighter, MANUAL_CONTROL at 25 messages per second.
-- The key handling was also tested without a real window or device, with stand-ins for GTK
-  and the pad (these tests are not included in this repository).
-- Ubuntu 26.04, Python 3.14, GTK 4.22.
-
-## Roadmap
-
-- A translator for a Bluetooth gamepad, with a watchdog against silent Bluetooth stalls,
-  will follow in this repository once it has been installed and tested on the vehicle.
+- BlueROV2 (standard, vectored frame), Navigator, ArduSub 4.5.7 (with an additional local patch,
+  unrelated to these programs), BlueOS 1.4.7, Cockpit 1.19.0, Ubuntu 26.04, Python 3.14,
+  GTK 4.22.
+- **Keyboard control:** land test on 2026-11-19, ROV disarmed, values read on the vehicle side
+  (all driving keys, camera, lights, 25 messages per second).
+- **Gamepad translator:** installed and tested with the ROV (disarmed) on 2026-11-27: sticks,
+  modes, gripper button, triggers, d-pad; batteries pulled → device gone after 3.8 s, output
+  neutral; link supervision 2 s after every connect.
+- **Pre-arm check:** used before arming on the author's ROV since November 2026.
+- **Display window:** the page logic has been shown on the vehicle since November 2026. The arm
+  button, the shutdown inside the window, the tiles and the tool buttons were added in December
+  2026 and have so far been tested **only with a simulated vehicle** (real GTK window, stand-ins
+  for BlueOS, the arm/shutdown commands and the sonars; buttons clicked through the accessibility
+  interface): arming only after a passed check and "Ja", one command per click, disarm retries,
+  shutdown until "Sonare still", reboot, tiles, banners, mouse-only buttons. These tests are not
+  included in this repository because they use recorded data from the author's vehicle.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| [`tastatur_pad.py`](tastatur_pad.py) | the program (identifiers and window texts are German, comments are English) |
-| [`start_keyboard.sh`](start_keyboard.sh) | starts it with the rights of the group `input` |
+| [`rov_anzeige_fenster.py`](rov_anzeige_fenster.py) | display window (GTK 4) |
+| [`rov_anzeige.py`](rov_anzeige.py) | reads the vehicle, builds the pages (originally for a Nextion display) |
+| [`vor_dem_armieren`](vor_dem_armieren) | pre-arm check (read-only) |
+| [`tastatur_pad.py`](tastatur_pad.py), [`start_keyboard.sh`](start_keyboard.sh) | keyboard control and its starter |
+| [`controller_bruecke.py`](controller_bruecke.py), [`start_controller.sh`](start_controller.sh) | gamepad translator and its on/off starter |
 | [`99-uinput.rules`](99-uinput.rules) | udev rule for `/dev/uinput` |
+| [`bluetooth/`](bluetooth/) | optional udev rule + systemd unit for the 2 s Bluetooth link supervision |
+
+Identifiers and window texts are German, comments and docstrings are English.
 
 ## About
 
-Written with the help of an AI assistant (Claude by Anthropic) and tested by the author on
-a real vehicle (see [Tested with](#tested-with)). Not affiliated with Blue Robotics,
-Microsoft or the ArduPilot project; product names are only used to describe compatibility.
+Written with the help of an AI assistant (Claude by Anthropic) and used by the author on a real
+vehicle (see [Tested with](#tested-with)). This repository was called `rov-steuerung`
+("ROV control") until December 2026. Not affiliated with Blue Robotics, Microsoft, Amazon or the
+ArduPilot project; product names are only used to describe compatibility.
 
 ## License
 

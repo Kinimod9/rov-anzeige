@@ -1,0 +1,9 @@
+# Sets the link supervision timeout of Bluetooth connection %I to 2 s (3200 slots).
+# Started by 99-rov-controller-lsto.rules each time the gamepad connects.
+[Unit]
+Description=ROV controller: Bluetooth link supervision 2 s for %I
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hcitool lst %I 3200
+ExecStartPost=/usr/bin/hcitool lst %I

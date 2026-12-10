@@ -1,0 +1,1031 @@
+#!/usr/bin/env python3
+"""vor_dem_armieren -- mechanical pre-dive check for BlueROV2 / ArduSub.
+
+Written 2026-11-03, reviewed and extended 2026-11-04 and 2026-11-05, in use on
+the author's ROV since 2026-11-11 (gripper check adapted 2026-12-04). Checks:
+  * x, y and r must be neutral at rest; z = 500 with a tight tolerance
+    (10 instead of 25 counts). BOTH MANUAL_CONTROL samples are checked.
+  * RC_CHANNELS: chan3..chan6 must be neutral on the vehicle (previously
+    only chan3), chan1/chan2 as a notice. Their counter runs in the same
+    3 s window as HEARTBEAT (previously in a separate 0.6 s window).
+  * Gripper buttons: regular AND shift buttons 4/5 must point to the gripper
+    -- "Actuator 3 min/max momentary" (today) or "Script 1/2" (after
+    the Lua lock), selectable via GREIFER_ERLAUBT; never mixed, never anything
+    else. Gripper functions on other buttons are an error as well.
+  * Rationale for the tolerances corrected: MANUAL has NO deadband
+    (mode_manual.cpp:32); 20 us on chan3 is ~5 % thrust, not "below
+    RC3_DZ".
+  * Base URL can be overridden via $ROV_BASIS_URL (default http://192.168.2.2),
+    so the check can be run against a test server. A marker from a
+    different address does NOT carry ergebnis "ok" and unlocks nothing.
+  * Unexpected responses (not a JSON object, missing fields, HTTP 404)
+    result in FEHL (fail) or "nicht messbar" (not measurable) instead of a crash.
+  * (2026-11-04) NaN/Infinity count as "not a number": json.loads accepts them,
+    and NaN would have passed every comparison "abs(x) > tolerance" (in the
+    original, z=NaN would have passed as "z OK"). A program error ends with
+    ABBRUCH 2 "NICHT armieren" (abort, do NOT arm) instead of a bare traceback.
+  * (2026-11-05) Every response is read with a size limit (MAX_ANTWORT, 1 MiB) and
+    an overall deadline (FRIST_S, 4 s per request: connect + headers + body),
+    never again with r.read() in one go. Too large, endless or
+    trickling responses result in ABBRUCH 2 "nicht messbar" -- instead of
+    consuming unbounded memory and time. Long texts from the mapping are
+    truncated in the messages.
+  * (2026-11-05, after independent review) Roll affects the motors: MANUAL_CONTROL
+    t must be neutral like x/y/r (ArduSub passes t unfiltered to chan2,
+    joystick.cpp:116; on the vectored frame roll drives motors 5/6), chan2
+    outside 1500 +/- TOL_CHAN is an ERROR (previously only a notice), and so is
+    an axis assigned to axis_t in the mapping. s/chan1 (pitch, drives no motor
+    on the vectored frame) remain a notice.
+  * (2026-11-05) MANUAL_CONTROL rate as a lower bound: counter difference divided
+    by the time from the start of the first to the end of the second request
+    (previously only by the sleep time -- with slow responses a
+    thin stream was overestimated). FAIL below 10 Hz, notice below 20 Hz.
+  * (2026-11-05) Armed state and mode from BOTH HEARTBEAT samples, the
+    RC channels from BOTH RC_CHANNELS samples.
+  * (2026-11-10) Cockpit 1.19.0: axes there are named data-lake-variable
+    'inputs/mavlink/axis-x..t' instead of 'axis_x..t'. achsen_kennung() evaluates
+    the PAIR of protocol and identifier the same way Cockpit does (only
+    mavlink-manual-control+axis_* or data-lake-variable+inputs/mavlink/axis-*),
+    so that the required axes AND the roll/pitch check (axis_t/axis_s) still
+    apply. An axis function assigned twice is an ERROR (review 2026-11-10).
+
+Read-only access (GET). If the check passes, a marker is written to
+$XDG_RUNTIME_DIR/rov_vorflug_ok.json; an optional pre-tool hook may require
+this marker and allow arming only while the marker is fresh.
+
+Exit 0 = all checks passed     Exit 1 = at least one check failed
+Exit 2 = not measurable (vehicle unreachable / data not updating)
+
+No third-party libraries. Python 3.9+.
+"""
+import argparse
+import http.client
+import json
+import math
+import os
+import signal
+import sys
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+
+# ------------------------------------------------------------------ Address
+BASIS_URL_STANDARD = "http://192.168.2.2"
+#   Can be overridden with the environment variable ROV_BASIS_URL (e.g.
+#   ROV_BASIS_URL=http://127.0.0.1:8099 for the test server), and, as
+#   before, with --host HOST or ROV_HOST (yields http://HOST). Precedence:
+#   --host, then ROV_BASIS_URL, then ROV_HOST, then this constant.
+#   ONLY for exactly this address does a passing run write ergebnis "ok"
+#   into the marker. For any other address it says "nur Test ..." there, and
+#   an optional pre-tool hook (requiring ergebnis == "ok") keeps blocking. So
+#   a test run that accidentally runs without its own XDG_RUNTIME_DIR
+#   cannot produce a real arming release. If the ROV really gets a different
+#   address, change it HERE.
+
+# ------------------------------------------------------- Reading with limits
+MAX_ANTWORT = 1024 * 1024   # Bytes per response (1 MiB). Measured 2026-10-23: the
+#   bag entry of the joystick mapping is 16-26 KB, a message from
+#   mavlink2rest (HEARTBEAT, RC_CHANNELS) under 1 KB, even the WHOLE
+#   bag branch "cockpit" 139 KB. Anything larger is not a valid response
+#   (wrong service, endless stream) and results in "nicht messbar". The original
+#   read every response completely into memory with r.read().
+#   If Content-Length announces more, nothing is read at all.
+FRIST_S = 4.0               # s per request, IN TOTAL: connect, headers, body.
+#   4 s as before -- but previously this applied only per socket operation: a
+#   service sending one byte every few seconds could hold the original
+#   indefinitely. Now an alarm (SIGALRM, main thread only) limits the
+#   whole request; in addition the read loop checks the
+#   deadline after every chunk. Worst case: 7 requests x 4 s + 3 s
+#   measuring window = 31 s.
+LESE_STUECK = 64 * 1024     # Bytes per read call (read1: at most one recv)
+
+# ---------------------------------------------------------------- Thresholds
+# What a deviation does -- ArduSub 4.5.7 in MANUAL mode (file:line
+# references below refer to the ArduSub 4.5.7 source code):
+#   * MANUAL has NO deadband. mode_manual.cpp:29-34 passes norm_input() --
+#     not norm_input_dz() -- of all six channels on to the motors,
+#     line 32 the vertical channel. STABILIZE and ACRO also pass the
+#     vertical channel on without deadband (mode_stabilize.cpp:63,
+#     mode_acro.cpp:40: set_throttle_out(channel_throttle->norm_input())).
+#     The RC deadband (RC3_DZ, 30 us) only acts via get_control_in() in the
+#     depth-hold modes ALT_HOLD/SURFTRAK/CIRCLE (mode_althold.cpp:107), there
+#     together with THR_DZ (Parameters.cpp:182-188). The old rationale
+#     "20 us are below RC3_DZ and produce no measurable thrust" was
+#     WRONG.
+#   * Vertical: chan3 = 1500 + (z - 500) * 0.8 * gain * JS_THR_GAIN
+#     (joystick.cpp:59-61,118). RC3_TRIM = 1100 (Parameters.h:406), RC3_MAX
+#     = 1900 -> norm_input = (chan3 - 1100) / 800; the motor command is
+#     2 * norm_input - 1 (AP_Motors_Class.h:159) = (chan3 - 1500) / 400.
+#     -> 1 us on chan3 = 0.25 %, 20 us = 5 % vertical command;
+#        1 z count = 0.8 us = 0.2 %.
+#   * Horizontal: chan4/5/6 = 1500 + r/x/y * 0.4 * gain (joystick.cpp:58,
+#     119,124,125), TRIM 1500, +/-400 us -> 1 us = 0.25 %, 1 count = 0.1 %.
+#     On a horizontal motor, yaw, forward/backward and lateral
+#     add up with factor +/-1 (AP_Motors6DOF.cpp:170-173, vectored frame).
+#   * Roll: chan2 = 1500 + t * 0.4 * gain + rollTrim (joystick.cpp:116);
+#     t is passed on by GCS_Mavlink.cpp:594-603 without checking
+#     enabled_extensions. On the vectored frame roll acts with +/-1 on motors 5/6
+#     (AP_Motors6DOF.cpp:174-175), pitch (chan1, s) on no motor.
+#     rollTrim (shift trim buttons, +/-200 us = 50 %, joystick.cpp:326) persists
+#     across disarm; re-selecting MANUAL clears it
+#     (mode_manual.cpp:10 -> set_neutral_controls, joystick.cpp:817-828).
+#   * Calculated with gain = JS_THR_GAIN = 1.0 (read on 2026-10-23:
+#     JS_GAIN_DEFAULT = JS_GAIN_MAX = JS_THR_GAIN = 1.0). For JS_GAIN this is
+#     the worst case (JS_GAIN_MAX <= 1.0, "Gain dec" makes every
+#     deviation smaller). JS_THR_GAIN, however, may go up to 4.0
+#     (Parameters.cpp:264-269): with JS_THR_GAIN = 2, 10 z counts (TOL_Z) would
+#     already be 16 us = 4 %. The actual limit for the vertical command is
+#     therefore TOL_CHAN on chan3, not TOL_Z.
+# Why a tolerance then, and not exactly the center? At rest the chain
+#   delivers exactly the center: controller_bruecke.py maps +/-2 raw steps
+#   around 128 to EXACTLY 0 (RUHEZONE), tastatur_pad.py sends 0, and Cockpit
+#   1.18.4 computes round(scale(0,-1,1,min,max)) -> z = 500, x/y/r = 0 (Cockpit's
+#   own deadband is off by default). If Cockpit reads a stick WITHOUT the bridge,
+#   it jitters at rest between raw values 127 and 128 (center 127.5),
+#   i.e. +/-0.4 % around the center = about 2 z or 4 x counts (measured on the
+#   right stick, controller_bruecke.py). Only this jitter should
+#   pass. Every fault being looked for
+#   lies far outside: z = 0 (empty mapping, 100 % down), an axis on
+#   a trigger (-1000), swapped min/max, a thumb resting on the stick.
+TOL_Z = 10            # counts around 500 -> at most 8 us on chan3 = 2 %
+#                       vertical command (until 2026-10-23: 25 = 20 us = 5 %).
+TOL_XYR = 20          # counts around 0 for x, y, r AND t (roll) -> at most
+#                       8 us on chan2/4/5/6 = 2 % per axis; on a
+#                       horizontal motor at most 6 % combined (24 us),
+#                       on motors 5/6 (roll + yaw) at most 4 %.
+TOL_CHAN = 10         # us around 1500 for chan2..chan6 (2.5 %). The input
+#                       tolerances give at most 8 us, plus 2 us margin
+#                       for rounding. Anything more does NOT come from a stick
+#                       at rest, but from a second source (e.g. an old
+#                       script with RC_CHANNELS_OVERRIDE) or -- on chan2 --
+#                       from a roll trim. Input hold is ruled out:
+#                       disarm clears it (AP_Arming_Sub.cpp:183). chan1
+#                       (pitch) only as a notice: pitch drives no motor on the
+#                       vectored frame (AP_Motors6DOF.cpp:170-175); the
+#                       intentional pitch trim buttons act there.
+MC_MIN_HZ = 10.0      # MANUAL_CONTROL, lower rate limit (see pruefe()).
+MC_WARN_HZ = 20.0     # Cockpit sends at 25 Hz (measured 24.9 Hz,
+#                       counter difference 24-25/s).
+#                       Below 20 Hz messages are being lost -> notice;
+#                       below 10 Hz the stream is so thin or the connection
+#                       so slow that the check no longer proves that
+#                       the stick acts reliably -> FAIL. ArduSub triggers
+#                       the input failsafe only after 3 s of silence; 0 Hz
+#                       means: nothing arrives at all.
+HB_MESSFENSTER = 3.0  # s. HEARTBEAT runs at 1 Hz. 3 s instead of 1.2 s, because
+#                       with a window of one period the sampling can
+#                       fall unluckily and the counter
+#                       appears to stand still (in a test: 780 -> 781 in 1.2 s,
+#                       i.e. 0.8 Hz). 3 s guarantees >= 2 steps.
+#                       RC_CHANNELS (2 Hz, 2026-10-23: 5428 -> 5439 in 5.5 s)
+#                       now runs in the same window (>= 5 steps); previously
+#                       its own 0.6 s, barely more than one period.
+MC_MESSFENSTER = 1.0  # s. At 25 Hz about 25 counter steps are expected.
+MODE_MANUAL = 19      # ArduSub custom_mode for MANUAL
+FLAG_SAFETY_ARMED = 128   # MAV_MODE_FLAG_SAFETY_ARMED in base_mode
+MIN_LIVE_ACHSEN = 4   # axis_x, axis_y, axis_z, axis_r -- fewer is not a
+#                       drivable mapping.
+MIN_LIVE_KNOEPFE = 2  # at least Arm and Disarm. The known-good version of
+#                       2026-10-21 has 17 regular + 10 shift buttons, the
+#                       export of 2026-10-23 18:25:40 (with shift 4/5) 17 + 12.
+PFLICHT_ACHSEN = {"axis_x", "axis_y", "axis_z", "axis_r"}
+PFLICHT_KNOEPFE = {"Arm", "Disarm"}
+EPOCH_BEKANNT_SCHLECHT = 1792668539698   # 2026-10-22T11:28:59.698Z, the
+#                       empty mapping that caused the incident.
+
+# --------------------------------------------------------- Gripper buttons
+# Cockpit button numbers (NOT ArduSub BTNn): 4 = LB = CLOSE, 5 = RB = OPEN.
+# Required for regular AND shift (otherwise holding shift while releasing would leave the gripper running).
+GREIFER_KNOEPFE = ("4", "5")
+GREIFER_PROTOKOLL = "mavlink-manual-control"
+GREIFER_VARIANTEN = {
+    # today: ArduSub button function 84/85 (servo_3_min/max_momentary) drives
+    # SERVO11 (actuator 3) directly as long as the button is held.
+    "aktuator": {"4": "Actuator 3 min momentary",
+                 "5": "Actuator 3 max momentary"},
+    # after the Lua lock: script_1/2 (108/109); the script drives SERVO11.
+    "skript": {"4": "Script 1", "5": "Script 2"},
+}
+#   The identifiers appear verbatim like this in Cockpit 1.18.4 (app.asar:
+#   new MAVLinkManualControlButtonAction("Script 1","Script 1"), likewise
+#   "Actuator 3 min momentary") and in the export of 2026-10-23 18:25:40.
+#   Compared exactly, including the protocol.
+GREIFER_ERLAUBT = ('skript',)
+#   Which variant applies. Here ("skript",): the author's ROV runs an ArduSub Lua
+#   gripper lock (not part of this repository) on script_1/2, so "Actuator 3" on
+#   4/5 is WRONG there, because it bypasses the lock. WITHOUT such a script set
+#   ("aktuator",) (do not forget the comma; ("aktuator") would be a string and is
+#   rejected), or ("aktuator", "skript") for both -- all four slots (regular and
+#   shift, buttons 4 and 5) must still belong to the SAME variant.
+GREIFER_ANSICHT = {"go_to_previous_view", "go_to_next_view"}
+#   Wrong mapping of 2026-10-23 15:28 (Cockpit's import of the vehicle defaults).
+
+BAG_PFAD = ("cockpit/settings-v2/fallback-user/"
+            "cockpit-joystick-functions-mapping-v1")
+MARKE_NAME = "rov_vorflug_ok.json"
+
+CSI = {"ok": "\033[32m", "fail": "\033[31m", "warn": "\033[33m", "0": "\033[0m"}
+
+
+class Nichtmessbar(Exception):
+    pass
+
+
+class _Fristablauf(Exception):
+    """Raised by the alarm. Deliberately NOT an OSError: urllib converts
+    OSError into URLError; this exception passes through unchanged."""
+
+
+def _wecker(signum, frame):
+    raise _Fristablauf()
+
+
+def _lies(req, url, frist, grenze):
+    """Response body with overall deadline and size limit -- never r.read()."""
+    ende = time.monotonic() + frist
+    with urllib.request.urlopen(req, timeout=frist) as r:
+        laenge = (r.headers.get("Content-Length") or "").strip()
+        if laenge.isascii() and laenge.isdecimal() and int(laenge) > grenze:
+            raise Nichtmessbar("%s kuendigt %s Bytes an, Grenze %d Bytes -- "
+                               "keine gueltige Antwort"
+                               % (url, kurz(laenge, 30), grenze))
+        teile, n = [], 0
+        while True:
+            if time.monotonic() > ende:
+                raise _Fristablauf()
+            stueck = r.read1(min(LESE_STUECK, grenze + 1 - n))
+            if not stueck:
+                # read1() does not report a premature connection close (unlike
+                # read()), so check against the announced length here.
+                if laenge.isascii() and laenge.isdecimal() \
+                        and n < int(laenge):
+                    raise Nichtmessbar("%s: Antwort unvollstaendig, %d von %s "
+                                       "Bytes" % (url, n, laenge))
+                return b"".join(teile)
+            teile.append(stueck)
+            n += len(stueck)
+            if n > grenze:
+                raise Nichtmessbar("%s liefert mehr als %d Bytes -- keine "
+                                   "gueltige Antwort, Lesen abgebrochen"
+                                   % (url, grenze))
+
+
+def hole(basis, pfad, frist=None, grenze=None):
+    frist = FRIST_S if frist is None else frist
+    grenze = MAX_ANTWORT if grenze is None else grenze
+    url = "%s/%s" % (basis, pfad.lstrip("/"))
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    try:
+        alter_wecker = signal.signal(signal.SIGALRM, _wecker)
+    except (ValueError, AttributeError, OSError):
+        alter_wecker = False    # not in the main thread: read loop only
+    try:
+        if alter_wecker is not False:
+            signal.setitimer(signal.ITIMER_REAL, frist)
+        try:
+            roh = _lies(req, url, frist, grenze)
+        finally:
+            if alter_wecker is not False:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+    except _Fristablauf:
+        raise Nichtmessbar("%s: keine vollstaendige Antwort in %.0f s"
+                           % (url, frist))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None          # entry or message does not exist
+        raise Nichtmessbar("%s antwortet mit HTTP %s" % (url, e.code))
+    except (urllib.error.URLError, OSError, TimeoutError,
+            http.client.HTTPException, ValueError) as e:
+        raise Nichtmessbar("%s nicht erreichbar: %s" % (url, kurz(e, 200)))
+    finally:
+        if alter_wecker is not False:
+            signal.signal(signal.SIGALRM, signal.SIG_DFL
+                          if alter_wecker is None else alter_wecker)
+    if not roh.strip() or roh.strip() == b"None":
+        return None
+    try:
+        return json.loads(roh)
+    except ValueError:
+        return None
+
+
+def kurz(x, n=80):
+    """Text for messages, at most n characters (values from the mapping
+    can be up to MAX_ANTWORT long)."""
+    s = str(x)
+    return s if len(s) <= n else "%s...(%d Zeichen)" % (s[:n], len(s))
+
+
+def als_dict(d):
+    return d if isinstance(d, dict) else {}
+
+
+def zahl(v):
+    """int or finite float -- no bool, no string, no NaN/Infinity.
+
+    json.loads accepts NaN and Infinity. NaN passes every comparison
+    "abs(v - 500) > TOL" (it is always false) and would otherwise pass as OK;
+    int(NaN) would crash."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    return v
+
+
+def liste(werte):
+    return "/".join(str(w) for w in werte)
+
+
+def msg(basis, sysid, compid, name):
+    return hole(basis, "mavlink2rest/mavlink/vehicles/%d/components/%d/"
+                       "messages/%s" % (sysid, compid, name))
+
+
+def nachricht(d):
+    return als_dict(als_dict(d).get("message"))
+
+
+def zaehler(d):
+    """Counter value from the status.time wrapper of mavlink2rest.
+
+    IMPORTANT: do NOT check last_update against the laptop clock. The Pi's
+    clock has no RTC and on 2026-10-23 was 23 h behind (measured: last_update
+    2026-10-22T12:05Z at a laptop time of 2026-10-23T11:10Z), although
+    the data were live. Freshness is therefore determined EXCLUSIVELY via the
+    counter difference.
+    """
+    c = als_dict(als_dict(als_dict(d).get("status")).get("time")).get("counter")
+    return c if isinstance(c, int) and not isinstance(c, bool) else None
+
+
+def aktion(eintrag):
+    """(protocol, identifier) of a mapping entry, otherwise (None, None)."""
+    a = als_dict(als_dict(eintrag).get("action"))
+    return a.get("protocol"), a.get("id")
+
+
+ACHSE_1_19 = "inputs/mavlink/axis-"
+ACHSEN_MC = {"axis_" + c for c in "xyzrst"}
+
+
+def achsen_kennung(protokoll, ident):
+    """Axis function of a mapping entry, checked as a PAIR (protocol, identifier)
+    as in Cockpit itself (1.18.4 manual-control-axis-id.ts:19-22, 1.19
+    joystick/protocols/data-lake.ts:94-98; reviewed 2026-11-10):
+      mavlink-manual-control + 'axis_z'                -> 'axis_z'  (Cockpit 1.18.4)
+      data-lake-variable     + 'inputs/mavlink/axis-z' -> 'axis_z'  (Cockpit 1.19.0)
+    Everything else (wrong protocol, different spelling) becomes 'protocol:identifier'
+    and never counts as a required axis - Cockpit would not send such an axis."""
+    if protokoll == "mavlink-manual-control" and ident in ACHSEN_MC:
+        return ident
+    if protokoll == "data-lake-variable" and isinstance(ident, str) \
+            and ident.startswith(ACHSE_1_19) and len(ident) == len(ACHSE_1_19) + 1 \
+            and ident[-1] in "xyzrst":
+        return "axis_" + ident[-1]
+    return "%s:%s" % (protokoll, ident)
+
+
+def ist_greiferfunktion(proto, ident):
+    """Everything that can move the gripper: any "Actuator 3 ..." function
+    (ArduSub servo_3_*, 71-75 and 84-87) and Script 1/2."""
+    if proto != GREIFER_PROTOKOLL or not isinstance(ident, str):
+        return False
+    return ident.startswith("Actuator 3 ") or ident in ("Script 1", "Script 2")
+
+
+def nach_nummer(paar):
+    """Sort key: "0", "1", ... "63" by number, everything else after that.
+    isdigit() alone is not enough: "²".isdigit() is true, int("²") crashes."""
+    k = str(paar[0])
+    if k.isascii() and k.isdecimal() and len(k) <= 6:
+        return (0, int(k), k)
+    return (1, 0, k)
+
+
+class Bericht:
+    def __init__(self, farbe=True):
+        self.zeilen = []
+        self.fehler = 0
+        self.warnungen = 0
+        self.farbe = farbe
+        self.werte = {}
+
+    still = False          # with --json, print no chatter to stdout
+
+    def _p(self, art, titel, text):
+        if self.still:
+            return
+        mark = {"ok": "OK  ", "fail": "FEHL", "warn": "WARN"}[art]
+        if self.farbe:
+            mark = CSI[art] + mark + CSI["0"]
+        print("  [%s] %-34s %s" % (mark, titel, text))
+
+    def ok(self, titel, text):
+        self._p("ok", titel, text)
+
+    def fail(self, titel, text):
+        self.fehler += 1
+        self._p("fail", titel, text)
+
+    def warn(self, titel, text):
+        self.warnungen += 1
+        self._p("warn", titel, text)
+
+
+def pruefe_greifer(kn, b):
+    """regular AND shift buttons 4/5 must operate the gripper: all four
+    slots the same allowed variant, nothing else. Returns the variant
+    or None."""
+    g = GREIFER_ERLAUBT
+    gueltig = (isinstance(g, (tuple, list)) and len(g) > 0
+               and all(isinstance(v, str) and v in GREIFER_VARIANTEN
+                       for v in g))
+    erlaubt = list(dict.fromkeys(g)) if gueltig else []
+    if not gueltig:
+        b.fail("Greiferknoepfe 4/5",
+               "Konstante GREIFER_ERLAUBT=%r ungueltig; moeglich sind %s, "
+               "als Tupel mit Komma, z. B. (\"skript\",)"
+               % (GREIFER_ERLAUBT, ", ".join(sorted(GREIFER_VARIANTEN))))
+        return None
+    soll = " oder ".join(
+        "'%s' / '%s'" % (GREIFER_VARIANTEN[v]["4"], GREIFER_VARIANTEN[v]["5"])
+        for v in erlaubt)
+
+    variante_je_platz = {}
+    falsch = []
+    for ebene in ("regular", "shift"):
+        d = als_dict(kn.get(ebene))
+        for k in GREIFER_KNOEPFE:
+            p, i = aktion(d.get(k))
+            treffer = [n for n, belegung in GREIFER_VARIANTEN.items()
+                       if p == GREIFER_PROTOKOLL and i == belegung[k]]
+            if treffer and treffer[0] in erlaubt:
+                variante_je_platz[(ebene, k)] = treffer[0]
+                continue
+            if p is None and i is None:
+                grund = "fehlt"
+            elif i == "no_function":
+                grund = "leer (no_function)"
+            else:
+                grund = "'%s' [%s]" % (kurz(i), kurz(p, 40))
+            if treffer:
+                grund += (" -- Variante '%s' ist laut GREIFER_ERLAUBT nicht "
+                          "(mehr) erlaubt" % treffer[0])
+            elif isinstance(i, str) and i in GREIFER_ANSICHT:
+                grund += (" -- Ansichtswechsel statt Greifer, die "
+                          "Fehlbelegung vom 23.10. (Import der "
+                          "Fahrzeug-Vorgaben)")
+            elif p == GREIFER_PROTOKOLL and any(
+                    i == belegung[k2] for belegung in GREIFER_VARIANTEN.values()
+                    for k2 in GREIFER_KNOEPFE if k2 != k):
+                grund += " -- 4 und 5 vertauscht"
+            falsch.append("%s[%s] = %s" % (ebene, k, grund))
+
+    sonst = []
+    for ebene in ("regular", "shift"):
+        for k, e in sorted(als_dict(kn.get(ebene)).items(), key=nach_nummer):
+            if str(k) in GREIFER_KNOEPFE:
+                continue
+            p, i = aktion(e)
+            if ist_greiferfunktion(p, i):
+                sonst.append("%s[%s] = '%s'" % (ebene, kurz(k, 20), kurz(i)))
+
+    varianten = sorted(set(variante_je_platz.values()))
+    ergebnis = None
+    if falsch:
+        b.fail("Greiferknoepfe 4/5",
+               "%s. Soll: regular UND shift 4 (LB, zu) / 5 (RB, auf) = %s, "
+               "alle vier dieselbe Variante." % ("; ".join(falsch), soll))
+    elif len(varianten) > 1:
+        b.fail("Greiferknoepfe 4/5",
+               "GEMISCHT: %s -- alle vier Plaetze muessen dieselbe Variante "
+               "haben." % ", ".join(
+                   "%s[%s] = %s" % (e, k, v)
+                   for (e, k), v in sorted(variante_je_platz.items())))
+    else:
+        ergebnis = varianten[0]
+        b.ok("Greiferknoepfe 4/5",
+             "regular+shift: 4 = '%s', 5 = '%s' (Variante %s)"
+             % (GREIFER_VARIANTEN[ergebnis]["4"],
+                GREIFER_VARIANTEN[ergebnis]["5"], ergebnis))
+    if sonst:
+        b.fail("Greiferfunktion ausserhalb 4/5",
+               "%s -- der Greifer gehoert nur auf Knopf 4/5. Ein 'Actuator 3' "
+               "woanders umgeht die Lua-Sperre; ein nicht-momentary "
+               "'Actuator 3 max' faehrt gegen den offenen Anschlag."
+               % ", ".join(sonst))
+    return ergebnis
+
+
+def pruefe(basis, b):
+    # --- 1. Vehicle is alive (counter difference, not clock time) --------
+    # HEARTBEAT, RC_CHANNELS and MANUAL_CONTROL are each fetched twice.
+    # Order (2026-11-05): the two MANUAL_CONTROL requests sit directly at the
+    # measuring window. For the rate, the time from the START of the first to
+    # the END of the second request counts -- the longest possible span between
+    # the two samples, so the rate is a lower bound. Previously it was divided
+    # only by the sleep time; with response times close to FRIST_S, 3 Hz
+    # became "5.3 Hz" and 25 Hz became "120 Hz" (review 2026-11-05).
+    t_hb1 = time.monotonic()
+    hb1 = msg(basis, 1, 1, "HEARTBEAT")
+    if hb1 is None:
+        raise Nichtmessbar("kein HEARTBEAT von 1/1 -- Fahrzeug aus oder "
+                           "mavlink2rest laeuft nicht")
+    c1 = zaehler(hb1)
+    t_rc1 = time.monotonic()
+    rc1 = msg(basis, 1, 1, "RC_CHANNELS")
+    rcc1 = zaehler(rc1)
+    t_mc1 = time.monotonic()
+    mc1 = msg(basis, 255, 240, "MANUAL_CONTROL")
+    t_mc1_ende = time.monotonic()
+    mcc1 = zaehler(mc1)
+    time.sleep(max(HB_MESSFENSTER, MC_MESSFENSTER))
+    t_mc2 = time.monotonic()
+    mc2 = msg(basis, 255, 240, "MANUAL_CONTROL")
+    t_mc2_ende = time.monotonic()
+    mcc2 = zaehler(mc2)
+    hb2 = msg(basis, 1, 1, "HEARTBEAT")
+    t_hb2_ende = time.monotonic()
+    c2 = zaehler(hb2)
+    rc2 = msg(basis, 1, 1, "RC_CHANNELS")
+    t_rc2_ende = time.monotonic()
+    rcc2 = zaehler(rc2)
+    dt_hb = t_hb2_ende - t_hb1
+    dt_rc = t_rc2_ende - t_rc1
+    dt_mc = t_mc2_ende - t_mc1              # longest span -> lower bound
+    dt_mc_innen = max(t_mc2 - t_mc1_ende, 1e-6)   # shortest -> upper bound
+
+    if c1 is None or c2 is None or c2 <= c1:
+        raise Nichtmessbar(
+            "HEARTBEAT-Zaehler fehlt oder steht still (%s -> %s in %.1f s). "
+            "mavlink2rest liefert den LETZTEN bekannten Wert weiter, auch wenn "
+            "das Fahrzeug schon weg ist -- ein stehender Zaehler ist deshalb "
+            "genau der Fall, in dem ein Blick auf chan3_raw luegt."
+            % (c1, c2, dt_hb))
+    b.ok("Fahrzeug lebt", "HEARTBEAT %d -> %d in %.1f s (mind. %.1f Hz)"
+         % (c1, c2, dt_hb, (c2 - c1) / dt_hb))
+
+    hbs = [m for m in (nachricht(hb1), nachricht(hb2))]
+
+    # --- 2. MANUAL_CONTROL arrives -------------------------------------
+    if mcc1 is None or mcc2 is None:
+        b.fail("MANUAL_CONTROL 255/240",
+               "Botschaft gar nicht vorhanden -- Cockpit sendet nicht (oder "
+               "enableForwarding ist aus). Der Knueppel ist wirkungslos.")
+        rate = 0.0
+    else:
+        rate = (mcc2 - mcc1) / dt_mc
+        zeiten = ("%.1f s vom Beginn der ersten bis zum Ende der zweiten "
+                  "Abfrage, davon %.1f s Messfenster"
+                  % (dt_mc, dt_mc_innen))
+        if mcc2 <= mcc1:
+            b.fail("MANUAL_CONTROL 255/240",
+                   "Zaehler steht (%d -> %d in %.1f s). Es kommt NICHTS an."
+                   % (mcc1, mcc2, dt_mc))
+        elif rate < MC_MIN_HZ:
+            langsam = ""
+            if dt_mc - dt_mc_innen > 1.0:
+                langsam = (" Die Antworten waren langsam (%.1f s ueber dem "
+                           "Messfenster) -- die Verbindung pruefen."
+                           % (dt_mc - dt_mc_innen))
+            b.fail("MANUAL_CONTROL 255/240",
+                   "%d -> %d, mindestens %.1f Hz (< %.1f Hz; %s). Cockpit "
+                   "sendet normal 25 Hz.%s"
+                   % (mcc1, mcc2, rate, MC_MIN_HZ, zeiten, langsam))
+        elif rate < MC_WARN_HZ:
+            b.warn("MANUAL_CONTROL 255/240",
+                   "%d -> %d, mindestens %.1f Hz (< %.1f Hz; %s). Cockpit "
+                   "sendet normal 25 Hz -- Botschaften gehen verloren oder "
+                   "die Verbindung ist langsam."
+                   % (mcc1, mcc2, rate, MC_WARN_HZ, zeiten))
+        else:
+            b.ok("MANUAL_CONTROL 255/240",
+                 "%d -> %d, mindestens %.1f Hz" % (mcc1, mcc2, rate))
+    b.werte["mc_rate"] = round(rate, 1)
+
+    # Both samples (start and end of the window) must be correct --
+    # but only if the counter is increasing. If it stands still, the values
+    # are stale and are NOT reported as OK (the original reported "z OK"
+    # here from stale data).
+    alle_proben = [m for m in (nachricht(mc1), nachricht(mc2)) if m]
+    mc_frisch = mcc1 is not None and mcc2 is not None and mcc2 > mcc1
+    proben = alle_proben if mc_frisch else []
+
+    def werte_von(feld, quelle=None):
+        return [zahl(p.get(feld))
+                for p in (proben if quelle is None else quelle)]
+
+    def nicht_pruefbar(felder):
+        if not alle_proben:
+            return "ohne MANUAL_CONTROL nicht pruefbar"
+        return ("nicht pruefbar: der MANUAL_CONTROL-Zaehler steigt nicht, %s "
+                "ist ein Altbestand" % " ".join(
+                    "%s=%s" % (f, liste(werte_von(f, alle_proben)))
+                    for f in felder))
+
+    # --- 3. z is 500 -----------------------------------------------------
+    zs = werte_von("z")
+    b.werte["z"] = zs[-1] if zs else None
+    if not proben:
+        b.fail("z-Achse", nicht_pruefbar(["z"]))
+    elif None in zs:
+        b.fail("z-Achse", "z fehlt oder ist keine Zahl (z=%s)" % liste(zs))
+    else:
+        zw = max(zs, key=lambda v: abs(v - 500))
+        if abs(zw - 500) > TOL_Z:
+            extra = ""
+            if abs(zw) <= TOL_Z:
+                extra = ("  <-- z=0 ist die Signatur der LEEREN Zuordnung: "
+                         "Cockpit findet keine Achse fuer axis_z und schreibt "
+                         "eine literale 0. Bei ArduSub ist die Mitte fuer z "
+                         "aber 500.")
+            elif zw >= 1000 - TOL_Z:
+                extra = "  <-- z=1000 ist 100 % AUFWAERTS."
+            b.fail("z-Achse",
+                   "z=%s, erwartet 500 +/- %d (Abweichung %.0f us auf chan3 "
+                   "= %.0f %% Vertikalbefehl).%s"
+                   % (liste(zs), TOL_Z, abs(zw - 500) * 0.8,
+                      abs(zw - 500) * 0.2, extra))
+        else:
+            b.ok("z-Achse", "z=%s (Mitte 500, Toleranz %d)"
+                 % (liste(zs), TOL_Z))
+
+    # --- 4. x, y, r are neutral; t (roll) too; s (pitch) notice -----------
+    def achsen_pruefen(titel, namen, als_fehler, wirkung):
+        achsen = [(n, werte_von(n)) for n in namen]
+        for n, vs in achsen:
+            b.werte[n] = vs[-1] if vs else None
+        melde = b.fail if als_fehler else b.warn
+        if not proben:
+            melde(titel, nicht_pruefbar(list(namen)))
+            return
+        text = " ".join("%s=%s" % (n, liste(vs)) for n, vs in achsen)
+        fehlen = [n for n, vs in achsen if None in vs]
+        aus = [(n, max(vs, key=abs)) for n, vs in achsen
+               if n not in fehlen and max(abs(v) for v in vs) > TOL_XYR]
+        if fehlen:
+            melde(titel, "%s fehlt oder ist keine Zahl (%s)"
+                  % (", ".join(fehlen), text))
+        elif aus:
+            extra = ""
+            if any(abs(v) >= 900 for _, v in aus):
+                extra = ("  <-- Vollausschlag: Achse auf einem Trigger, "
+                         "min/max verdreht oder falscher Ruhewert.")
+            melde(titel,
+                  "%s, erwartet je |Wert| <= %d (%s).%s%s"
+                  % (text, TOL_XYR,
+                     ", ".join("%s = %.0f %% Befehl" % (n, abs(v) * 0.1)
+                               for n, v in aus), extra, wirkung))
+        else:
+            b.ok(titel, "%s (Toleranz +/- %d)" % (text, TOL_XYR))
+
+    achsen_pruefen("x/y/r neutral", ("x", "y", "r"), True, "")
+    achsen_pruefen("t (Roll) neutral", ("t",), True,
+                   "  Roll wirkt in MANUAL auf Motor 5/6 (gegeneinander). "
+                   "Quelle: eine Achse auf axis_t in der Cockpit-Zuordnung.")
+    achsen_pruefen("s (Nick)", ("s",), False,
+                   "  Nick treibt beim Rahmen vectored keinen Motor -- nur "
+                   "Hinweis; die Zuordnung (axis_s) ansehen.")
+
+    # --- 5. RC_CHANNELS: what ArduSub makes of it -------------------------
+    # Both samples; the worse one counts (previously only the last one).
+    rcs = [m for m in (nachricht(rc1), nachricht(rc2)) if m]
+    kan_alle = {i: [zahl(m.get("chan%d_raw" % i)) for m in rcs]
+                for i in range(1, 7)}
+
+    def schlechtester(i):
+        vs = kan_alle[i]
+        if not vs or None in vs:
+            return None
+        return max(vs, key=lambda v: abs(v - 1500))
+
+    kan = {i: schlechtester(i) for i in range(1, 7)}
+
+    def kt(i):
+        return liste(kan_alle[i]) if kan_alle[i] else "None"
+
+    b.werte["chan3_raw"] = kan[3]
+    b.werte["chan1_6"] = [kan[i] for i in range(1, 7)]
+    if not rcs:
+        b.fail("RC_CHANNELS", "nicht vorhanden")
+    elif rcc1 is None or rcc2 is None or rcc2 <= rcc1:
+        # Freshness here too via the counter, not via last_update.
+        b.fail("RC_CHANNELS",
+               "Zaehler steht (%s -> %s in %.1f s) -- chan3_raw=%s us ist "
+               "ein Altbestand und beweist nichts." % (rcc1, rcc2, dt_rc,
+                                                       kt(3)))
+    else:
+        chan3 = kan[3]
+        if chan3 is None:
+            b.fail("RC_CHANNELS.chan3_raw", "nicht vorhanden (%s)" % kt(3))
+        elif abs(chan3 - 1500) > TOL_CHAN:
+            extra = ""
+            if chan3 <= 1120:
+                # Plain %: the text is inserted via %s, not formatted itself
+                # (the original had %% here, which appeared doubled).
+                extra = ("  <-- 1100 us ist 100 % ABWAERTS. Das ist der "
+                         "gemessene Zustand vom 2026-10-22.")
+            b.fail("RC_CHANNELS.chan3_raw",
+                   "%s us, erwartet 1500 +/- %d us (%.0f %% Vertikalbefehl).%s"
+                   % (kt(3), TOL_CHAN, abs(chan3 - 1500) / 4.0, extra))
+        else:
+            b.ok("RC_CHANNELS.chan3_raw",
+                 "%s us (Mitte 1500, Toleranz %d us)" % (kt(3), TOL_CHAN))
+
+        namen = {4: "Gieren", 5: "vor/zurueck", 6: "seitwaerts"}
+        text = " ".join("chan%d=%s" % (i, kt(i)) for i in (4, 5, 6))
+        fehlen = [i for i in (4, 5, 6) if kan[i] is None]
+        aus = [i for i in (4, 5, 6)
+               if kan[i] is not None and abs(kan[i] - 1500) > TOL_CHAN]
+        if fehlen:
+            b.fail("RC_CHANNELS.chan4-6", "nicht vorhanden (%s)" % text)
+        elif aus:
+            b.fail("RC_CHANNELS.chan4-6",
+                   "%s us, erwartet 1500 +/- %d us. Abweichend: %s. Ist x/y/r "
+                   "oben neutral, kommt das von einer zweiten Quelle "
+                   "(RC_CHANNELS_OVERRIDE?)."
+                   % (text, TOL_CHAN, ", ".join(
+                       "%s %+d us" % (namen[i], kan[i] - 1500) for i in aus)))
+        else:
+            b.ok("RC_CHANNELS.chan4-6", "%s us (Toleranz %d us)"
+                 % (text, TOL_CHAN))
+
+        # chan2 = roll: affects motors (motors 5/6) -> error.
+        if kan[2] is None:
+            b.fail("RC_CHANNELS.chan2 (Roll)", "nicht vorhanden (%s)" % kt(2))
+        elif abs(kan[2] - 1500) > TOL_CHAN:
+            b.fail("RC_CHANNELS.chan2 (Roll)",
+                   "%s us, erwartet 1500 +/- %d us (%.0f %% Roll auf Motor "
+                   "5/6, gegeneinander). Ist t oben neutral, ist es eine "
+                   "Roll-Trimmung (bleibt ueber Disarm bestehen) oder eine "
+                   "zweite Quelle. Trimmung loeschen: Modus MANUAL neu "
+                   "waehlen (ruft set_neutral_controls auf)."
+                   % (kt(2), TOL_CHAN, abs(kan[2] - 1500) / 4.0))
+        else:
+            b.ok("RC_CHANNELS.chan2 (Roll)", "%s us (Toleranz %d us)"
+                 % (kt(2), TOL_CHAN))
+
+        # chan1 = pitch: no motor effect on the vectored frame -> notice.
+        if kan[1] is None or abs(kan[1] - 1500) > TOL_CHAN:
+            b.warn("RC_CHANNELS.chan1 (Nick)",
+                   "chan1=%s us -- Nick-Trimmung aktiv? Beim Rahmen vectored "
+                   "ohne Motorwirkung. Nur Hinweis." % kt(1))
+        else:
+            b.ok("RC_CHANNELS.chan1 (Nick)", "chan1=%s us" % kt(1))
+
+    # --- 6. disarmed and MANUAL (both HEARTBEAT samples) ------------------
+    bits_alle = [zahl(als_dict(als_dict(h).get("base_mode")).get("bits"))
+                 for h in hbs]
+    if None in bits_alle:
+        b.fail("Scharfzustand", "base_mode fehlt -- nicht pruefbar (bits=%s)"
+               % liste(bits_alle))
+    elif any(int(x) & FLAG_SAFETY_ARMED for x in bits_alle):
+        b.fail("Scharfzustand",
+               "Fahrzeug ist ARMIERT (base_mode bits=%s). Diese Pruefung ist "
+               "eine VOR-Flug-Pruefung; am scharfen Fahrzeug sagt sie nichts."
+               % liste(bits_alle))
+    else:
+        b.ok("Scharfzustand", "disarmiert (base_mode bits=%s)"
+             % liste(bits_alle))
+
+    cms = [als_dict(h).get("custom_mode") for h in hbs]
+    if any(cm != MODE_MANUAL or isinstance(cm, bool) for cm in cms):
+        b.fail("Flugmodus",
+               "custom_mode=%s, erwartet %d (MANUAL). In STABILIZE/DEPTH HOLD "
+               "wirkt der Regler mit und eine Fehleingabe sieht man am "
+               "chan3_raw nicht mehr eindeutig."
+               % (liste(kurz(cm, 30) for cm in cms), MODE_MANUAL))
+    else:
+        b.ok("Flugmodus", "custom_mode=%s (MANUAL)" % liste(cms))
+
+    st = als_dict(als_dict(hbs[-1]).get("system_status")).get("type")
+    if st not in ("MAV_STATE_STANDBY", "MAV_STATE_ACTIVE"):
+        b.warn("system_status", "%s -- vor dem Armieren klaeren (nur Hinweis, "
+                                "kein Abbruchgrund)" % kurz(st, 60))
+
+    # --- 7. Joystick mapping on the vehicle -------------------------------
+    bag = hole(basis, "bag/v1.0/get/" + BAG_PFAD)
+    if not isinstance(bag, dict) or not isinstance(bag.get("value"), dict):
+        b.fail("Zuordnung auf dem Fahrzeug",
+               "Eintrag %s fehlt oder ist unlesbar -- damit sind auch die "
+               "Greiferknoepfe nicht pruefbar" % BAG_PFAD)
+        b.werte["zuordnung"] = "fehlt"
+        b.werte["greifer"] = None
+        return
+
+    v = bag["value"]
+    epoch = bag.get("epochLastChangedLocally")
+
+    def live(d):
+        out = []
+        for _, e in sorted(als_dict(d).items(), key=nach_nummer):
+            _, i = aktion(e)
+            if isinstance(i, str) and i and i != "no_function":
+                out.append(i)
+        return out
+
+    # Axes in both Cockpit formats (1.18.4 axis_z, 1.19 inputs/mavlink/axis-z),
+    # as a pair of protocol and identifier (achsen_kennung)
+    achsen = []
+    for _, e in sorted(als_dict(v.get("axesCorrespondencies")).items(),
+                       key=nach_nummer):
+        p, i = aktion(e)
+        if isinstance(i, str) and i and i != "no_function":
+            achsen.append(achsen_kennung(p, i))
+    # Cockpit forbids two axes on the same function (stores/controller.ts);
+    # which one then applies depends on the version -> error
+    doppelt = sorted({a for a in achsen if a in ACHSEN_MC and achsen.count(a) > 1})
+    kn = als_dict(v.get("buttonsCorrespondencies"))
+    regular = live(kn.get("regular"))
+    shift = live(kn.get("shift"))
+
+    fehlende_a = PFLICHT_ACHSEN - set(achsen)
+    fehlende_k = PFLICHT_KNOEPFE - set(regular)
+    if not achsen and not regular and not shift:
+        b.fail("Zuordnung auf dem Fahrzeug",
+               "LEER -- alle %d Achsen und alle Knoepfe stehen auf "
+               "no_function. Das ist exakt der Zustand vom 2026-10-22."
+               % len(als_dict(v.get("axesCorrespondencies"))))
+    elif fehlende_a or fehlende_k or doppelt or len(achsen) < MIN_LIVE_ACHSEN \
+            or len(regular) < MIN_LIVE_KNOEPFE:
+        b.fail("Zuordnung auf dem Fahrzeug",
+               "unvollstaendig: %d Achsen %s, %d regulaere Knoepfe. Fehlt: %s%s"
+               % (len(achsen), kurz(achsen, 200), len(regular),
+                  ", ".join(sorted(fehlende_a | fehlende_k)) or "-",
+                  ("; doppelt belegt: " + ", ".join(doppelt)) if doppelt else ""))
+    else:
+        b.ok("Zuordnung auf dem Fahrzeug",
+             "'%s', %d Achsen / %d+%d Knoepfe"
+             % (kurz(v.get("name"), 60), len(achsen), len(regular),
+                len(shift)))
+
+    # axis_t (roll) and axis_s (pitch): not assigned in the target mapping.
+    # Cockpit fills manualControlState.t from an axis assigned to axis_t;
+    # ArduSub turns it into roll on motors 5/6 -> error. axis_s (pitch) drives
+    # no motor on the vectored frame -> notice.
+    if "axis_t" in achsen:
+        b.fail("Zuordnung: axis_t (Roll)",
+               "eine Achse steuert Roll (MANUAL_CONTROL t). Roll treibt in "
+               "MANUAL Motor 5/6 gegeneinander; die Soll-Belegung hat keine "
+               "Roll-Achse.")
+    if "axis_s" in achsen:
+        b.warn("Zuordnung: axis_s (Nick)",
+               "eine Achse steuert Nick (MANUAL_CONTROL s). Beim Rahmen "
+               "vectored ohne Motorwirkung, in der Soll-Belegung nicht "
+               "vorgesehen. Nur Hinweis.")
+
+    if epoch == EPOCH_BEKANNT_SCHLECHT:
+        b.fail("Zuordnung: Zeitstempel",
+               "epochLastChangedLocally=%d ist genau der Schreibvorgang der "
+               "leeren Zuordnung vom 2026-10-22 13:28:59 Ortszeit." % epoch)
+    b.werte["zuordnung"] = "%s/%dA+%dK" % (kurz(v.get("name"), 60),
+                                           len(achsen), len(regular))
+    b.werte["zuordnung_epoch"] = (epoch if isinstance(epoch, int)
+                                  and not isinstance(epoch, bool) else None)
+
+    # --- 8. Gripper buttons regular AND shift 4/5 -------------------------
+    b.werte["greifer"] = pruefe_greifer(kn, b)
+
+
+def marke_pfad():
+    rt = os.environ.get("XDG_RUNTIME_DIR") or ("/run/user/%d" % os.getuid())
+    return os.path.join(rt if os.path.isdir(rt)
+                        else os.path.expanduser("~/.cache"), MARKE_NAME)
+
+
+def basis_url(host=None):
+    """--host, otherwise $ROV_BASIS_URL, otherwise $ROV_HOST, otherwise default."""
+    if host:
+        url = "http://" + host
+    elif os.environ.get("ROV_BASIS_URL"):
+        url = os.environ["ROV_BASIS_URL"]
+    elif os.environ.get("ROV_HOST"):
+        url = "http://" + os.environ["ROV_HOST"]
+    else:
+        url = BASIS_URL_STANDARD
+    return url.strip().rstrip("/")
+
+
+def url_gueltig(url):
+    try:
+        t = urllib.parse.urlsplit(url)
+        t.port                  # raises ValueError on a malformed port
+    except ValueError:
+        return False
+    return (t.scheme in ("http", "https") and bool(t.hostname)
+            and not t.query and not t.fragment
+            and not any(c.isspace() for c in url))
+
+
+def ergebnis_text(fehler, basis):
+    if fehler:
+        return "versagt (%d)" % fehler
+    if basis == BASIS_URL_STANDARD:
+        return "ok"
+    return ("nur Test: geprueft wurde %s statt %s -- gibt das Armieren "
+            "nicht frei" % (basis, BASIS_URL_STANDARD))
+
+
+def baue_marke(werte, fehler, basis):
+    return dict(werte, ts=time.time(), ergebnis=ergebnis_text(fehler, basis),
+                host=urllib.parse.urlsplit(basis).netloc, basis_url=basis)
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Vorflugpruefung BlueROV2. Nur GET. Schreibt bei Erfolg "
+                    "eine Marke, die andere Werkzeuge pruefen koennen. Adresse: "
+                    "--host, sonst $ROV_BASIS_URL, sonst http://$ROV_HOST, "
+                    "sonst %s." % BASIS_URL_STANDARD)
+    ap.add_argument("--host", default=None,
+                    help="Rechnername/IP des ROV, ergibt http://HOST")
+    ap.add_argument("--keine-marke", action="store_true",
+                    help="nur pruefen, keine Marke schreiben")
+    ap.add_argument("--json", action="store_true", help="Ergebnis als JSON")
+    a = ap.parse_args()
+
+    # Every check attempt invalidates an OLD marker -- even one that fails
+    # or cannot measure. Otherwise an optional pre-tool hook would still accept
+    # an earlier success marker for 120 s after a failure.
+    # Found in the review on 2026-10-23.
+    try:
+        os.remove(marke_pfad())
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        print("ABBRUCH 2: alte Marke %s nicht loeschbar (%s). NICHT armieren."
+              % (marke_pfad(), e))
+        return 2
+
+    basis = basis_url(a.host)
+    b = Bericht(farbe=sys.stdout.isatty() and not a.json)
+    b.still = a.json
+    if not url_gueltig(basis):
+        grund = "Basis-URL %r ist keine http(s)-Adresse" % basis
+        if a.json:
+            print(json.dumps({"ergebnis": "nicht messbar", "grund": grund}))
+        else:
+            print("ABBRUCH 2: %s. NICHT armieren." % grund)
+        return 2
+    if not a.json:
+        print("vor_dem_armieren  ->  %s   %s"
+              % (basis, time.strftime("%Y-%m-%d %H:%M:%S")))
+        if basis != BASIS_URL_STANDARD:
+            print("  HINWEIS: nicht die Standardadresse %s -- eine Marke "
+                  "gibt das Armieren NICHT frei." % BASIS_URL_STANDARD)
+    try:
+        pruefe(basis, b)
+    except Nichtmessbar as e:
+        if a.json:
+            print(json.dumps({"ergebnis": "nicht messbar", "grund": str(e)}))
+        else:
+            print("  [%s] %-34s %s" % ("ABBR", "nicht messbar", e))
+            print("\nABBRUCH 2: nicht messbar. NICHT armieren.")
+        return 2
+    except Exception as e:
+        # Program error or a completely unexpected response (e.g. JSON
+        # nested deeper than json.loads can handle). Never silent
+        # and never with a marker -- the old one was already deleted above.
+        traceback.print_exc()
+        grund = "interner Fehler %s: %s" % (type(e).__name__, e)
+        if a.json:
+            print(json.dumps({"ergebnis": "nicht messbar", "grund": grund}))
+        else:
+            print("\nABBRUCH 2: %s. NICHT armieren." % grund)
+        return 2
+
+    marke = baue_marke(b.werte, b.fehler, basis)
+
+    if b.fehler == 0 and not a.keine_marke:
+        p = marke_pfad()
+        tmp = p + ".neu"
+        with open(tmp, "w") as fh:
+            json.dump(marke, fh)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, p)
+        marke["marke"] = p
+
+    if a.json:
+        print(json.dumps(marke, indent=1))
+    elif b.fehler == 0:
+        if marke["ergebnis"] == "ok":
+            print("\nBESTANDEN. Marke: %s  (gilt 120 s)"
+                  % marke.get("marke", "nicht geschrieben"))
+        else:
+            print("\nBESTANDEN, aber nur gegen %s. Marke: %s -- sie traegt "
+                  "ergebnis '%s' und gibt das Armieren NICHT frei."
+                  % (basis, marke.get("marke", "nicht geschrieben"),
+                     marke["ergebnis"]))
+        if b.warnungen:
+            print("  %d Warnung(en) -- bitte ansehen." % b.warnungen)
+    else:
+        print("\nVERSAGT: %d Pruefung(en). NICHT armieren. Keine Marke "
+              "geschrieben." % b.fehler)
+    return 0 if b.fehler == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

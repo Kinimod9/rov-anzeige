@@ -1,0 +1,9 @@
+# Optional: every time the Bluetooth gamepad connects, set its link supervision
+# timeout to 2 s (3200 slots). A silent radio loss then makes the gamepad
+# disappear quickly, and controller_bruecke.py sets everything to neutral.
+# udevd itself may not use Bluetooth (RestrictAddressFamilies), so the rule
+# starts a systemd service. HID_ID = vendor/product of the gamepad used here
+# (it reports as 1949:0402) - change it for a different gamepad.
+# Install: copy to /etc/udev/rules.d/ and rov-bt-lsto@.service to
+# /etc/systemd/system/, then "udevadm control --reload" and "systemctl daemon-reload".
+ACTION=="add", SUBSYSTEM=="hid", ENV{HID_ID}=="0005:00001949:00000402", ENV{HID_UNIQ}=="?*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rov-bt-lsto@%E{HID_UNIQ}.service"

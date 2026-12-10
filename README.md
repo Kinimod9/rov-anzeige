@@ -1,13 +1,19 @@
-# rov-anzeige
+<div align="center">
 
-**A topside panel for a BlueROV2 next to Blue Robotics Cockpit: the vehicle state at a glance,
-arm/disarm with a pre-arm check, a clean shutdown that tells you when to unplug the battery –
-plus keyboard driving and a translator for a Bluetooth gamepad.**
+<img src="./assets/banner.svg" alt="rov-anzeige — Topside panel for a BlueROV2 next to Blue Robotics Cockpit" width="100%">
 
-![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
-![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)
-![Python 3](https://img.shields.io/badge/python-3-blue.svg)
-![GTK 4](https://img.shields.io/badge/GTK-4-4a86cf.svg)
+<p>
+  <img src="./assets/badge-python.svg" alt="Python 3" width="88" height="26">&nbsp;&nbsp;<img src="./assets/badge-gtk.svg" alt="GTK 4.12+" width="96" height="26">&nbsp;&nbsp;<img src="./assets/badge-linux.svg" alt="Linux" width="70" height="26">&nbsp;&nbsp;<img src="./assets/badge-blueos.svg" alt="BlueOS · ArduSub" width="138" height="26">&nbsp;&nbsp;<a href="LICENSE"><img src="./assets/badge-license.svg" alt="MIT License" width="107" height="26"></a>
+</p>
+
+<p>
+  <sub><a href="#quick-start">Quick Start</a> · <a href="#the-display-window">Display Window</a> · <a href="#pre-arm-check">Pre-arm Check</a> · <a href="#keyboard-control">Keyboard Control</a> · <a href="#bluetooth-gamepad-translator">Gamepad Translator</a> · <a href="#safety-notes">Safety Notes</a></sub>
+</p>
+
+</div>
+
+**The vehicle state at a glance, arm/disarm with a pre-arm check, a clean shutdown that tells you
+when to unplug the battery – plus keyboard driving and a translator for a Bluetooth gamepad.**
 
 *"Anzeige" is German for "display". The window texts are German; a translation of every text you
 need is given below.*
@@ -356,6 +362,7 @@ the display window; its log goes to `controller_bruecke.log` in the same folder.
 | [`controller_bruecke.py`](controller_bruecke.py), [`start_controller.sh`](start_controller.sh) | gamepad translator and its on/off starter |
 | [`99-uinput.rules`](99-uinput.rules) | udev rule for `/dev/uinput` |
 | [`bluetooth/`](bluetooth/) | optional udev rule + systemd unit for the 2 s Bluetooth link supervision |
+| [`assets/`](assets/) | banner and badges of this README |
 
 Identifiers and window texts are German, comments and docstrings are English.
 

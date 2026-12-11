@@ -15,6 +15,35 @@
 **The vehicle state at a glance, arm/disarm with a pre-arm check, a clean shutdown that tells you
 when to unplug the battery – plus keyboard driving and a translator for a Bluetooth gamepad.**
 
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <h3>⌨️ Keyboard control</h3>
+      Drive the ROV <b>without any gamepad</b>: <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> to move,
+      <kbd>Q</kbd>/<kbd>E</kbd> to yaw, <kbd>R</kbd>/<kbd>F</kbd> up and down, <kbd>Space</kbd> as
+      emergency stop, three speed levels, gripper, lights and camera tilt on single keys. Cockpit
+      sees an ordinary Xbox gamepad.<br><br>
+      <a href="#keyboard-control">→ Keyboard control</a>
+    </td>
+    <td width="33%" valign="top">
+      <h3>🔌 Shutdown with battery reminder</h3>
+      One click shuts the Raspberry Pi down cleanly. The window <b>watches until the Pi is really
+      off</b> (ping, plus 10 s for the SD card), then tells you in red to unplug the battery – and
+      turns green once the sonars have gone silent, so nothing keeps draining the battery.<br><br>
+      <a href="#the-display-window">→ Shutdown</a>
+    </td>
+    <td width="33%" valign="top">
+      <h3>🎮 Bluetooth gamepad control</h3>
+      Makes a <b>cheap Bluetooth gamepad</b> work in Cockpit: the translator maps its buttons to a
+      virtual Xbox gamepad, keeps arming off the pad and sets <b>everything to neutral within a few
+      seconds</b> when the radio link is lost.<br><br>
+      <a href="#bluetooth-gamepad-translator">→ Gamepad translator</a>
+    </td>
+  </tr>
+</table>
+
+All three are started from buttons in the display window – and never two inputs at the same time.
+
 *"Anzeige" is German for "display". The window texts are German; a translation of every text you
 need is given below.*
 

@@ -71,6 +71,44 @@ the open window to the front. Always visible: right-click on the title bar -> "A
 import json, os, re, signal, subprocess, sys, threading, time, traceback, urllib.parse, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))       # python3 -I omits the script directory
 import rov_anzeige as ra
+# ---------------- Language (11.12.2026, user request: window also in English) ----------------
+# The program ALWAYS works with the German texts (they are the internal keys, also for comparisons).
+# Only when displaying, T() turns them into English if SPRACHE is "en" (table in uebersetzung.py).
+# Choice: --lang de|en, otherwise the system language (LC_ALL, LC_MESSAGES, LANG: starts with "de" -> German,
+# otherwise English).
+SPRACHE = None
+_ohne_uebersetzung = set()
+
+
+def sprache_waehlen(argv=()):
+    global SPRACHE
+    argv = list(argv)
+    if "--lang" in argv and argv.index("--lang") + 1 < len(argv):
+        wahl = argv[argv.index("--lang") + 1].lower()
+        if wahl not in ("de", "en"):
+            raise SystemExit("--lang de oder --lang en")
+        SPRACHE = wahl
+    else:
+        umgebung = next((os.environ.get(v) for v in ("LC_ALL", "LC_MESSAGES", "LANG") if os.environ.get(v)), "")
+        SPRACHE = "de" if umgebung.lower().startswith("de") else "en"
+    return SPRACHE
+
+
+def T(text):
+    """Display text in the chosen language. Unknown texts stay German (reported once in the log)."""
+    if SPRACHE is None:
+        sprache_waehlen()
+    if SPRACHE != "en" or not text:
+        return text
+    import uebersetzung
+    e = uebersetzung.englisch(text)
+    if e is None:
+        if text not in _ohne_uebersetzung and len(_ohne_uebersetzung) < 500:
+            _ohne_uebersetzung.add(text)
+            ra.melde("OHNE UEBERSETZUNG: %r" % text[:200])
+        return text
+    return e
+
 
 APP_ID = "local.rov.Anzeige"      # = StartupWMClass for a desktop icon
 TAKT_S = 1.0                      # like lauf() in rov_anzeige.py: data once per second
@@ -437,7 +475,8 @@ def gui(argv):
 
     class Fenster(Gtk.ApplicationWindow):
         def __init__(self, app):
-            super().__init__(application=app, title="ROV-Anzeige")
+            super().__init__(application=app, title=T("ROV-Anzeige"))
+            self.texte_de = {}                                 # widget -> German text (internal key)
             self.add_css_class("rov-anzeige")
             self.letzte = time.monotonic()
             self.zustand, self.zuletzt_armiert, self.extra = None, False, {}
@@ -468,7 +507,8 @@ def gui(argv):
             for i, titel in enumerate(KACHELN):                # 3 columns x 2 rows
                 spalte = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
                 spalte.add_css_class("karte")
-                t = Gtk.Label(label=titel, xalign=0)
+                t = Gtk.Label(label="", xalign=0)
+                self.beschrifte(t, titel)
                 t.set_css_classes(["kachel-titel"])
                 wert = Gtk.Label(label="--", xalign=0.5, wrap=True, justify=Gtk.Justification.CENTER, vexpand=True)
                 wert.set_css_classes(self.klassen(ra.WEISS, ra.GRAU, "kachel"))
@@ -476,14 +516,16 @@ def gui(argv):
                 spalte.append(wert)
                 raster.attach(spalte, (i % 3) * 2, i // 3, 2, 1)
                 self.kacheln.append(wert)
-            self.armknopf = Gtk.Button(label="ARMIEREN")
+            self.armknopf = Gtk.Button(label="")
+            self.beschrifte(self.armknopf, "ARMIEREN")
             self.armknopf.set_css_classes(["arm", "armieren"])
             self.armknopf.set_sensitive(False)
-            self.armknopf.set_tooltip_text("Armieren: erst Vorprüfung, dann Nachfrage. Armiert: DISARM (ein Klick).")
+            self.armknopf.set_tooltip_text(T("Armieren: erst Vorprüfung, dann Nachfrage. Armiert: DISARM (ein Klick)."))
             self.armknopf.connect("clicked", self.arm_klick)
             self.armknopf.set_focusable(False)                 # mouse ONLY: space/Enter (e.g. while driving with
             self.armknopf.set_focus_on_click(False)            # the keyboard control) must not trigger any button
-            self.armstatus = Gtk.Label(label="warte auf Daten vom ROV", xalign=0, wrap=True, hexpand=True)
+            self.armstatus = Gtk.Label(label="", xalign=0, wrap=True, hexpand=True)
+            self.beschrifte(self.armstatus, "warte auf Daten vom ROV")
             self.armstatus.set_css_classes(["armstatus"])
             raster.attach(self.armknopf, 0, 2, 2, 1)
             raster.attach(self.armstatus, 2, 2, 4, 1)
@@ -493,9 +535,10 @@ def gui(argv):
                      "Herunterfahren oder Neustart (mit Nachfrage). Danach zeigt das Fenster, wann der Akku ab ist."),
                     ("controller", "Controller starten", "Übersetzer für den Bluetooth-Controller an/aus"),
                     ("tastatur", "Tastatursteuerung starten", "Tastatursteuerung starten (nie zugleich mit Controller)"))):
-                k = Gtk.Button(label=text)
+                k = Gtk.Button(label="")
+                self.beschrifte(k, text)
                 k.set_css_classes(["werkzeug"])
-                k.set_tooltip_text(tipp)
+                k.set_tooltip_text(T(tipp))
                 k.connect("clicked", self.werkzeug_klick, name)
                 k.set_focusable(False)                         # mouse ONLY (see arm button)
                 k.set_focus_on_click(False)
@@ -510,7 +553,8 @@ def gui(argv):
             for j, nr in enumerate(DETAIL_SEITEN):             # details | network, cards of equal height
                 spalte = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
                 spalte.add_css_class("karte")
-                titel = Gtk.Label(label=schoen(ra.SEITEN[nr]).upper(), xalign=0)
+                titel = Gtk.Label(label="", xalign=0)
+                self.beschrifte(titel, schoen(ra.SEITEN[nr]).upper())
                 titel.set_css_classes(["kachel-titel"])
                 spalte.append(titel)
                 reihe = [self.etikett("--", ra.WEISS, ra.GRAU) for _ in range(ZEILEN - 1)]
@@ -520,7 +564,8 @@ def gui(argv):
                 raster.attach(spalte, j * 3, 4, 3, 1)
                 self.etiketten.append((nr, reihe))
             aussen.append(raster)
-            self.meldung = Gtk.Label(label="Letzte ROV-Meldung: --", xalign=0, wrap=True)
+            self.meldung = Gtk.Label(label="", xalign=0, wrap=True)
+            self.beschrifte(self.meldung, "Letzte ROV-Meldung: --")
             self.meldung.set_css_classes(["meldung"])
             aussen.append(self.meldung)
             self.set_child(aussen)
@@ -533,13 +578,25 @@ def gui(argv):
             return [art, "fg-" + css_farbe(schrift), "bg-" + css_farbe(hinten)]
 
         def etikett(self, text, schrift, hinten):
-            e = Gtk.Label(label=text, xalign=0.5, width_chars=26)
+            e = Gtk.Label(label="", xalign=0.5, width_chars=26)
+            self.beschrifte(e, text)
             e.set_css_classes(self.klassen(schrift, hinten))
             return e
 
+        def beschrifte(self, w, text_de):
+            """The ONLY place that sets labels: remembers the German text (internal key) and shows T(text_de).
+            Logic only compares text_von(), never get_label() - the language cannot switch anything."""
+            self.texte_de[w] = text_de
+            anzeige = T(text_de)
+            if w.get_label() != anzeige:
+                w.set_label(anzeige)
+
+        def text_von(self, w):
+            """The German text w was last labelled with (internal key)."""
+            return self.texte_de.get(w, "")
+
         def setze(self, e, text, schrift, hinten, art="zeile"):
-            if e.get_label() != text:
-                e.set_label(text)
+            self.beschrifte(e, text)
             k = self.klassen(schrift, hinten, art)
             if set(e.get_css_classes()) != set(k):
                 e.set_css_classes(k)
@@ -633,8 +690,7 @@ def gui(argv):
             elif zaehler != self.meldung_zaehler and text:
                 self.meldung_text = f"Letzte ROV-Meldung ({time.strftime('%H:%M:%S')}): {text}"
             self.meldung_zaehler = zaehler
-            if self.meldung.get_label() != self.meldung_text:
-                self.meldung.set_label(self.meldung_text)
+            self.beschrifte(self.meldung, self.meldung_text)
 
         # ---------------- Banner (battery) ----------------
         def zeige_banner(self, text, farbe):
@@ -642,8 +698,7 @@ def gui(argv):
                 if self.banner.get_visible():
                     self.banner.set_visible(False)
                 return
-            if self.banner.get_label() != text:
-                self.banner.set_label(text)
+            self.beschrifte(self.banner, text)
             k = ["banner", "banner-" + farbe]
             if set(self.banner.get_css_classes()) != set(k):
                 self.banner.set_css_classes(k)
@@ -861,8 +916,7 @@ def gui(argv):
             for name, (text, aktiv) in soll.items():
                 k = self.werkzeug[name]
                 aktiv = aktiv and jetzt >= self.klick_sperre[name]
-                if k.get_label() != text:
-                    k.set_label(text)
+                self.beschrifte(k, text)
                 if k.get_sensitive() != aktiv:
                     k.set_sensitive(aktiv)
 
@@ -885,7 +939,7 @@ def gui(argv):
             laeuft_schon = ctl if name == "controller" else tas
             andere = tas if name == "controller" else ctl
             starten = not laeuft_schon
-            if (self.werkzeug[name].get_label() != erwartet or andere or self.beschaeftigt is not None
+            if (self.text_von(self.werkzeug[name]) != erwartet or andere or self.beschaeftigt is not None
                     or (starten and armiert) or (name == "tastatur" and tas)):
                 ra.melde("Werkzeug-Knopf: %s nicht ausgefuehrt (Zustand geaendert)" % name)
                 self.werkzeuge_zeigen()
@@ -908,7 +962,7 @@ def gui(argv):
             armiert = self.zustand["armiert"] if self.frisch() else self.zuletzt_armiert
             if armiert:
                 text, klassen, aktiv = "DISARM", ["arm", "disarm"], True        # disarm always works
-                if self.frisch() and self.armstatus.get_label() in (            # start with the ROV armed
+                if self.frisch() and self.text_von(self.armstatus) in (         # start with the ROV armed
                         "warte auf Daten vom ROV", "keine frischen Daten vom ROV – Armieren gesperrt"):
                     self.status("ARMIERT – zum Stoppen DISARM drücken", "gut")
             else:
@@ -917,25 +971,24 @@ def gui(argv):
                 klassen = ["arm", "armieren"]
                 aktiv = self.frisch() and self.beschaeftigt is None and self.aus is None
                 if not self.frisch() and self.beschaeftigt is None and self.aus is None and \
-                        self.armstatus.get_label() in ("", "warte auf Daten vom ROV", "DISARMIERT"):
+                        self.text_von(self.armstatus) in ("", "warte auf Daten vom ROV", "DISARMIERT"):
                     self.status("keine frischen Daten vom ROV – Armieren gesperrt", "warte")
-                elif self.frisch() and self.armstatus.get_label() in (
+                elif self.frisch() and self.text_von(self.armstatus) in (
                         "warte auf Daten vom ROV", "keine frischen Daten vom ROV – Armieren gesperrt"):
                     self.status("")
-            if self.armknopf.get_label() != text:
-                self.armknopf.set_label(text)
+            self.beschrifte(self.armknopf, text)
             if set(self.armknopf.get_css_classes()) != set(klassen):
                 self.armknopf.set_css_classes(klassen)
             if self.armknopf.get_sensitive() != aktiv:
                 self.armknopf.set_sensitive(aktiv)
 
         def status(self, text, art=""):
-            self.armstatus.set_label(text)
+            self.beschrifte(self.armstatus, text)
             self.armstatus.set_css_classes(["armstatus"] + ([art] if art else []))
             return False
 
         def arm_klick(self, _knopf):
-            if self.armknopf.get_label() == "DISARM":
+            if self.text_von(self.armknopf) == "DISARM":       # internal key, not the display
                 ra.melde("Arm-Knopf: DISARM geklickt")
                 self.arm_nr += 1                               # a running pre-arm check/confirmation becomes invalid
                 self.beschaeftigt, self.vorpruefung_zeit = None, None
@@ -994,15 +1047,15 @@ def gui(argv):
         def nachfrage(self, titel, text, knoepfe, rueckruf):
             """Own small confirmation window: buttons mouse ONLY (not focusable), so that space/arrow keys
             of the keyboard control trigger nothing (review M3). Closing = button 0. rueckruf(wahl) exactly once."""
-            w = Gtk.Window(title=titel, transient_for=self, modal=True, resizable=False)
+            w = Gtk.Window(title=T(titel), transient_for=self, modal=True, resizable=False)
             w.add_css_class("rov-anzeige")
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
             for rand in ("top", "bottom", "start", "end"):
                 getattr(box, f"set_margin_{rand}")(14)
-            kopf = Gtk.Label(label=titel, xalign=0)
+            kopf = Gtk.Label(label=T(titel), xalign=0)
             kopf.add_css_class("nachfrage-titel")
             box.append(kopf)
-            box.append(Gtk.Label(label=text, xalign=0, wrap=True, max_width_chars=60))
+            box.append(Gtk.Label(label=T(text), xalign=0, wrap=True, max_width_chars=60))
             reihe = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, homogeneous=True)
             erledigt = []
 
@@ -1016,7 +1069,7 @@ def gui(argv):
 
             alle = []
             for i, beschriftung in enumerate(knoepfe):
-                k = Gtk.Button(label=beschriftung)
+                k = Gtk.Button(label=T(beschriftung))
                 k.set_css_classes(["werkzeug"])
                 k.set_focusable(False)
                 k.set_focus_on_click(False)
@@ -1189,15 +1242,17 @@ def text(argv):
     time.sleep(1.2)
     w = rov.lies()
     kopf, seiten = seiten_berechnen(w, rov)
-    print(f"Kopf: {kopf[0]}  schrift #{css_farbe(kopf[1])} hinten #{css_farbe(kopf[2])}")
+    en = SPRACHE == "en"
+    print(f"{'Header' if en else 'Kopf'}: {T(kopf[0])}  schrift #{css_farbe(kopf[1])} hinten #{css_farbe(kopf[2])}")
     for titel, t, schrift, hinten in kacheln_berechnen(seiten, w is not None, ("(nur im Fenster)", ra.WEISS, ra.GRAU)):
-        print(f"  [{titel}] {schoen(t)}  hinten #{css_farbe(hinten)}")
+        print(f"  [{T(titel)}] {T(schoen(t))}  hinten #{css_farbe(hinten)}")
     for nr, zeilen in enumerate(seiten):
-        print(f"--- Seite {nr + 1}: {ra.SEITEN[nr]}")
+        print(f"--- {'Page' if en else 'Seite'} {nr + 1}: {T(schoen(ra.SEITEN[nr]))}")
         for t, schrift, hinten in zeilen:
-            print(f"  {t:<28} schrift #{css_farbe(schrift)} hinten #{css_farbe(hinten)}")
+            print(f"  {T(schoen(t)):<28} schrift #{css_farbe(schrift)} hinten #{css_farbe(hinten)}")
     return 0
 
 
 if __name__ == "__main__":
+    sprache_waehlen(sys.argv)
     sys.exit(text(sys.argv) if "--text" in sys.argv else gui(sys.argv))

@@ -63,7 +63,7 @@ flowchart LR
 ```
 
 - The display window reads the vehicle through BlueOS (`mavlink2rest`, system information) about
-  once per second and pings the two sonars. It only **writes** when you click: arm/disarm
+  once per second and pings the Raspberry Pi and the two sonars. It only **writes** when you click: arm/disarm
   commands (`MAV_CMD_COMPONENT_ARM_DISARM`; one for arming, up to three for disarming) or one
   shutdown/reboot request to BlueOS.
 - Keyboard control and gamepad translator create the **same** virtual pad; a shared lock makes
@@ -115,6 +115,11 @@ same folder.
 
 ## The display window
 
+<p align="center">
+  <img src="./assets/screenshot.png" alt="The display window: six tiles, arm button, tool buttons, details and network status" width="720">
+  <br><sub>Screenshot with a simulated vehicle (test bench data).</sub>
+</p>
+
 From top to bottom:
 
 | Area | Content |
@@ -124,7 +129,7 @@ From top to bottom:
 | Six tiles | **ZUSTAND** state · **AKKU** battery (green from 15.2 V, yellow from 14.4 V, red below; 4S battery) · **LECK** leak · **TIEFE / MODUS** depth and flight mode · **STEUERUNG** control input · **PI-TEMPERATUR** Raspberry Pi temperature (yellow from 70 °C, red from 80 °C) |
 | Arm button | **ARMIEREN** (arm) or red **DISARM**, with a status line next to it |
 | Tool buttons | **ROV herunterfahren …** (shut down the ROV) · **Controller starten/beenden** (start/stop the gamepad translator) · **Tastatursteuerung starten** (start keyboard control) |
-| Details / Netz | pressures and temperatures inside and in the water, attitude, heading, climb rate, ArduSub uptime · response time, sonars, Pi load, heartbeat – without anything that the tiles already show |
+| Details / Netz | pressures and temperatures inside and in the water, attitude, heading, climb rate, ArduSub uptime · response time, sonars, Pi load, heartbeat – always five rows each (`--` without a connection), so the layout never jumps |
 | Last line | **Letzte ROV-Meldung** – the last STATUSTEXT from the vehicle with the time it arrived |
 
 **STEUERUNG (control input)** tells you whether driving commands really reach the vehicle:
@@ -140,23 +145,34 @@ it measures how many `MANUAL_CONTROL` messages from Cockpit arrive per second.
 last click.
 
 - Disarmed: **ARMIEREN**. A click first runs the [pre-arm check](#pre-arm-check). Only if it
-  passes, a dialog asks "Jetzt armieren?" (arm now?) with **Nein** (no) preselected. Only
-  **Ja, armieren** sends one arm command – **without** force, so ArduSub runs its own pre-arm
-  checks. If ArduSub refuses, its reason is shown next to the button. A passed check is valid
-  for 60 s. Without fresh data the button is disabled.
+  passes, a small window asks "Jetzt armieren?" (arm now?) and lists any warnings of the check.
+  Its buttons **Nein** (no) and **Ja, armieren** only become clickable after 1 s, so a repeated
+  click cannot fall through. On **Ja, armieren** the window checks once more: `MANUAL_CONTROL`
+  must still arrive (fresh, at least 2 per second), z must be at rest (500 ± 10) and x, y, r, t
+  near 0 (± 20) – a held key or stick at that moment refuses arming. Only then it sends one arm
+  command – **without** force, so ArduSub runs its own pre-arm checks. If ArduSub refuses, its
+  reason is shown next to the button. A passed check is valid for 30 s. Without fresh data the
+  button is disabled.
 - Armed: red **DISARM**. One click, no dialog. If the vehicle does not report "disarmed" within
   1.5 s, the command is sent again; the third attempt uses force. DISARM stays clickable even
   when the data is old.
 
 **Shutdown.** **ROV herunterfahren …** is only clickable when the vehicle reports fresh data
-and is not armed. A dialog offers **Abbrechen** (cancel, preselected), **Neustart** (reboot) and
+and is not armed. A small window offers **Abbrechen** (cancel), **Neustart** (reboot) and
 **Herunterfahren** (shut down) and shows the battery voltage. Then:
 
-1. orange "fährt herunter" (shutting down) until the Raspberry Pi no longer answers (up to 90 s);
-2. red **JETZT AKKU ABZIEHEN** – the Pi is off, but sonars, lights and electronics still draw
+1. orange "fährt herunter" (shutting down) until the Raspberry Pi no longer answers **ping**
+   (three times in a row; up to 90 s). A silent `mavlink2rest` alone does not count – BlueOS
+   stops its services before the Pi is actually off;
+2. orange "noch 10 s warten" (wait another 10 s) so the Pi can finish writing to its SD card;
+3. red **JETZT AKKU ABZIEHEN** – the Pi is off, but sonars, lights and electronics still draw
    current from the battery. The window keeps pinging the two sonars;
-3. green **Sonare still** once the sonars have been silent for 10 s – the battery is most likely
-   unplugged. A reboot instead waits until the vehicle answers again (up to 150 s).
+4. green **Sonare still** once the sonars have been silent for 20 s – the battery is most likely
+   unplugged (or the tether is disconnected – have a look).
+
+If the Pi never answered a ping during the session (ping blocked?), the window does not claim
+it is off; it asks you to look at the Pi's LEDs instead. A reboot waits until the Pi was really
+gone and answers again (up to 150 s).
 
 The same red reminder appears without a shutdown whenever the Pi cannot be reached but the
 sonars still answer and the window has seen the vehicle before ("PI NICHT ERREICHBAR – ABER DER
@@ -165,13 +181,15 @@ an orange "startet das ROV gerade?" (is the ROV still booting?).
 
 **Tool buttons.** They start the programs of this repository in their own session (they keep
 running when the window is closed). Gamepad translator and keyboard control are never offered at
-the same time: while one runs, the button of the other is disabled. After a click a button is
-locked for 3 s, so a double click cannot start and stop the translator.
+the same time: while one runs, the button of the other is disabled. Neither can be **started**
+while the vehicle is armed (a newly connected pad could send z = 0); stopping still works.
+After a click both buttons are locked for 3 s, and the click re-checks what is running, so a
+double click cannot start and stop the translator. While the pre-arm check, the arm question or
+the arm command is in progress, all tool buttons are disabled.
 
-**All buttons in the window are mouse-only.** They cannot take the keyboard focus, so the space
-bar or Enter – for example while driving with the keyboard control – can never press a button in
-this window. (The two confirmation dialogs can be answered with the keyboard; their preselected
-answers are **Nein** and **Abbrechen**.)
+**All buttons are mouse-only – also in the two question windows.** They cannot take the keyboard
+focus, so the space bar, Enter or the arrow keys – for example while driving with the keyboard
+control – can never press a button. Closing a question window counts as **Nein** / **Abbrechen**.
 
 The tile and page logic comes from `rov_anzeige.py`, which was first written for a small
 Nextion touch display on an Arduino bridge and is reused unchanged here.
@@ -327,6 +345,7 @@ the display window; its log goes to `controller_bruecke.log` in the same folder.
 |---|---|
 | STEUERUNG shows **KEINE BEFEHLE** | Is the gamepad translator or the keyboard control running? After the pad was removed and created again, Cockpit may have switched joystick forwarding off: move a stick or click the gamepad icon in Cockpit. Close Cockpit's joystick settings page. |
 | ARMIEREN says "Vorprüfung NICHT bestanden: …" | The pre-arm check failed; the reason follows the colon. Run `python3 vor_dem_armieren` for the full report. |
+| "nicht armiert: …" right after **Ja, armieren** | The second check at the moment of the click failed: no fresh commands, z not at 500, or a stick/key held (x, y, r or t not at 0). Let go of everything, wait for **kommt an** in STEUERUNG and start again. |
 | "ArduSub hat NICHT armiert (…)" | ArduSub refused; the reason in brackets is ArduSub's own (for example a PreArm message). |
 | Shutdown button disabled | It is disabled while the vehicle is armed or no fresh data arrives ("Herunterfahren (erst DISARM)" / "(ROV nicht da)"). |
 | Keyboard control: `--info` says "Zugriff auf /dev/uinput: NEIN" | Is the udev rule installed, are you in the group `input`, did you reboot? |
@@ -348,7 +367,11 @@ the display window; its log goes to `controller_bruecke.log` in the same folder.
   2026 and have so far been tested **only with a simulated vehicle** (real GTK window, stand-ins
   for BlueOS, the arm/shutdown commands and the sonars; buttons clicked through the accessibility
   interface): arming only after a passed check and "Ja", one command per click, disarm retries,
-  shutdown until "Sonare still", reboot, tiles, banners, mouse-only buttons. These tests are not
+  shutdown until "Sonare still", reboot, tiles, banners, mouse-only buttons. Since 2026-12-11
+  also: no arming when z = 0, a held axis or missing commands at the moment of "Ja"; the real
+  question window (1 s lock, not reachable by keyboard); "BlueOS gone but Pi still answers
+  ping" never asks to unplug the battery, and the battery reminder comes at least 10 s after the
+  Pi stopped answering. The code was also reviewed twice for logic errors. These tests are not
   included in this repository because they use recorded data from the author's vehicle.
 
 ## Files

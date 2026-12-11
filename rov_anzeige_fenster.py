@@ -1,41 +1,50 @@
 #!/usr/bin/env python3
-"""ROV display in a window - version 3 (04.12.2026, written with Claude). First version 19.11.2026 (user request: "I
-broke the screen. Can you make a small window on the laptop that shows the same information as the
-display").
+"""ROV display in a window - version 3 (04.12.2026, written with Claude). First version 19.11.2026 (user request:
+the physical display was broken, so show the same information in a small window on the laptop).
+Layout 3.2 (11.12.2026, draft, presentation only): one 6-column grid, equal heights and spacing, muted
+colours (CSS only), more compact (naturally approx. 700 x 385 px content instead of approx. 730 x 460). Texts and logic
+unchanged.
 
 LAYOUT (top to bottom)
-- Banner (only when needed): red "KEINE DATEN - BILD ALT" (no data for 4 s); red/orange/green battery banner (see below).
+- Banner (only when needed): red "KEINE DATEN - BILD ALT" (no data for 4 s); red/orange/green battery banner
+  (see below).
 - Bar with the only clock ("ROV-Anzeige HH:MM:SS", red "ARMIERT HH:MM:SS").
-- SIX LARGE TILES (3 x 2; version 3, user request 04.12. "improve the window in general"): STATE, BATTERY,
+- SIX LARGE TILES (3 x 2; version 3, user request 04.12.: general improvement of the window): STATE, BATTERY,
   LEAK, DEPTH/MODE, PI TEMPERATURE - text and colour 1:1 from the overview page of rov_anzeige.py (same
-  thresholds: battery green from 15.2 V, yellow from 14.4 V, otherwise red; Pi yellow from 70, red from 80 degrees) - and
-  CONTROL: do control commands (MANUAL_CONTROL from Cockpit) reach the ROV? "kommt an (25/s)" green; "KEINE BEFEHLE"
+  thresholds: battery green from 15.2 V, yellow from 14.4 V, otherwise red; Pi yellow from 70, red from 80 degrees) -
+  and CONTROL: do control commands (MANUAL_CONTROL from Cockpit) reach the ROV? "kommt an (25/s)" green; "KEINE BEFEHLE"
   orange (controller off or Cockpit forwarding off, see 04.12.); disarmed with z = 0 red "z = 0 - NICHT ARMIEREN"
   (z = 0 means full throttle downwards, incident 22.10.).
 - Arm button with status line (see below).
 - Buttons: shut down ROV / controller / keyboard control.
 - Below: DETAILS and NETWORK (texts/colours UNCHANGED from rov_anzeige.py 4.1, ROV.lies() and ZEICHNER), but WITHOUT
-  what is already shown above (version 3.1, user request "Aren't there now tiles that show the same thing"):
-  no overview column any more, no "--" lines, mode, KEINE VERBINDUNG, LECK, "SONARE AN = AKKU DRAN", heartbeat
-  fresh (ueberfluessig()).
+  what is already shown above (version 3.1, user request: no information that the tiles already show):
+  no overview column any more, no mode, no KEINE VERBINDUNG. Since 11.12. both cards ALWAYS show exactly 5
+  lines (missing values as "--"), so the picture does not jump on connect/disconnect (detail_zeilen()).
 - Bottom: last message from the ROV (STATUSTEXT) with time of day, e.g. "Greifersperre v5 laeuft" or a PreArm reason.
 
-SHUTDOWN IN THE WINDOW (version 3, user request 04.12. "implement the shutdown ... more")
+SHUTDOWN IN THE WINDOW (version 3, user request 04.12.: fuller shutdown support in the window)
 - Button "ROV herunterfahren ..." is only clickable while the ROV reports fresh data and is NOT armed.
 - Confirmation dialog with battery voltage: Cancel (default) / Reboot / Shut down. Checked once more before sending:
   fresh and not armed? Then ONE POST to BlueOS /commander/v1.0/shutdown (aus_befehl).
-- Shut down: "faehrt herunter ..." until the Pi stops answering (at most 90 s). If the sonars answered before,
-  red "JETZT AKKU ABZIEHEN" is shown afterwards until the sonars have been silent for 10 s, then green "Sonare still -
-  Akku sehr wahrscheinlich ab" (sonars stay on the battery without the Pi; a battery was once deep-discharged that way).
-- Reboot: waits until the ROV answers again (at most 150 s), reports "wieder da".
+- Shut down: "faehrt herunter ..." until the Pi stops answering PING (3 x in a row; mavlink2rest alone
+  is not enough, BlueOS stops before the Pi; overall deadline 90 s from the command), then wait another 10 s (SD card).
+  Then red "JETZT AKKU ABZIEHEN" (disconnect the battery now) until the sonars have been silent for 20 s, then green
+  "Sonare still - Akku sehr wahrscheinlich ab" (sonars stay on the battery without the Pi; a battery was once
+  deep-discharged that way). If the ping never answered in this session, the window does NOT say "Akku abziehen",
+  but asks to look at the LEDs (changes 11.12.2026 after two logic reviews).
+- Reboot: waits until the Pi was gone by ping and then answers again (at most 150 s), reports "wieder da".
 - Battery banner also without shutdown: Pi unreachable but sonars answer -> red "Pi weg, Akku noch dran"
   (if the ROV was already connected in this session) or orange "startet das ROV gerade?" (never connected yet).
 - (On the author's laptop a separate shutdown script for a desktop icon also exists; it is not part of this repository.)
 
-ARM BUTTON (04.12.2026, user request: "just one button that shows armed when the ROV is disarmed and vice versa")
+ARM BUTTON (04.12.2026, user request: a single button that shows arm when the ROV is disarmed and vice versa)
 - ROV disarmed: "ARMIEREN". Click -> pre-arm check vor_dem_armieren from this folder (GET only). Only if it reports
-  PASSED: confirmation "Jetzt armieren?" (No is default). Only on "Yes": ONE arm command WITHOUT force.
-  The pre-arm check is valid for at most 60 s. If ArduSub refuses, the reason is shown below the button.
+  PASSED: confirmation "Jetzt armieren?" (no default button). Only on "Yes": ONE arm command WITHOUT force.
+  The pre-arm check is valid for at most 30 s. On "Yes" it is checked AGAIN: MANUAL_CONTROL fresh, rate ok, z = 500
+  +-10, x/y/r/t = 0 +-20 (otherwise not armed). The confirmation is a separate window, buttons mouse only and
+  clickable only after 1 s; [WARN] notes of the pre-arm check are shown in it. If ArduSub refuses, the reason is
+  shown below the button.
 - ROV armed: red "DISARM". One click, no confirmation, resend after 1.5 s, third attempt with force.
 - Label only from the state read from the vehicle; without fresh data ARMIEREN is blocked, DISARM stays clickable.
 
@@ -78,13 +87,21 @@ MC_URL = ra.BASIS + "/mavlink2rest/v1/mavlink/vehicles/255/components/240/messag
 HIER = os.path.dirname(os.path.abspath(__file__))                     # repository folder
 VORPRUEFUNG = [os.path.join(HIER, "vor_dem_armieren")]
 VORPRUEFUNG_FRIST_S = 45          # maximum run time of the pre-arm check
-VORPRUEFUNG_GILT_S = 60           # maximum time between a passed pre-arm check and "Yes"
+VORPRUEFUNG_GILT_S = 30           # max. time between a passed pre-arm check and "Yes" (review 11.12.: 60 -> 30)
 ARM_WARTE_S = 4.0                 # wait this long for "armed", then read the reason
 DISARM_WARTE_S = 1.5
-FORCE = 21196.0
+FORCE = 21196.0                   # force value for DISARM (ArduSub 4.5.7; force ARM would be 2989 - never used here)
 AUS_WARTE_S = 90                  # shutdown: wait this long for the Pi to go away
 NEUSTART_WARTE_S = 150            # reboot: wait this long for it to come back
-AKKU_STILL_S = 10                 # the sonars must be silent this long ("battery off")
+AKKU_STILL_S = 20                 # the sonars must be silent this long ("battery off"; ping every 5 s -> 4 rounds)
+PI_TAKT_S = 2.0                   # ping to the Pi (not only mavlink2rest: BlueOS stops before the Pi)
+PI_WEG_FEHLER = 3                 # this many pings in a row without answer = Pi gone (approx. 6 s)
+PI_NACHWARTEN_S = 10              # then wait this long before "JETZT AKKU ABZIEHEN" (SD card)
+SENDEN_FRIST_S = 45               # shutdown: answer to the command at the latest by then (urlopen 10 s per step)
+NACHFRAGE_SPERRE_MS = 1000        # confirmation buttons clickable only after 1 s (no click-through)
+Z_RUHE, Z_TOLERANZ = 500, 10      # on "Yes": z must be at rest (like TOL_Z in vor_dem_armieren)
+ACHSEN_TOLERANZ = 20              # on "Yes": x, y, r, t around 0 (like TOL_XYR in vor_dem_armieren)
+MC_FRISCH_S = 2.5                 # on "Yes": last MANUAL_CONTROL sample at most this old
 FERTIG_ZEIGEN_S = 20              # the green "battery off" banner stays this long
 AKKU_BANNER_MAX_S = 1800          # the red "JETZT AKKU ABZIEHEN" ends at the latest after this (like the script)
 MIN_RATE = 2.0                    # MANUAL_CONTROL per second, below this "KEINE BEFEHLE"
@@ -95,6 +112,7 @@ PROGRAMME = {"controller": os.path.join(HIER, "start_controller.sh"),
              "tastatur": os.path.join(HIER, "start_keyboard.sh")}
 ERKENNUNG = {"controller": (b"controller_bruecke.py",), "tastatur": (b"tastatur_pad_neu.py", b"tastatur_pad.py")}
 KLICK_SPERRE_S = 3.0
+PI_HOST = urllib.parse.urlsplit(ra.BASIS).hostname     # 192.168.2.2
 _gestartet = []                   # Popen objects of the launchers - reaped later (no zombies)
 
 
@@ -148,7 +166,7 @@ def laeuft(name):
             except OSError:
                 continue
             if teile and os.path.basename(teile[0]).startswith(b"python3") and any(
-                    t.endswith(m) for t in teile[1:] for m in ERKENNUNG[name]):
+                    os.path.basename(t) in ERKENNUNG[name] for t in teile[1:]):     # exact file name
                 return True
     return False
 
@@ -163,7 +181,8 @@ def vorpruefung():
         return False, f"Vorprüfung nicht startbar ({e}) – nicht armiert"
     aus = (r.stdout or "")[-20000:]
     if r.returncode == 0 and "BESTANDEN. Marke:" in aus:
-        return True, "Vorprüfung bestanden"
+        hinweise = [" ".join(z.split("]", 1)[1].split()) for z in aus.splitlines() if "[WARN]" in z]
+        return True, "Vorprüfung bestanden" + (" – Hinweise: " + "; ".join(hinweise)[:300] if hinweise else "")
     gruende = [z.split("]", 1)[1].strip() for z in aus.splitlines() if "[FEHL]" in z or "[ABBR]" in z]
     if not gruende:
         gruende = [z.strip() for z in aus.splitlines()
@@ -199,7 +218,10 @@ def zusatz_lesen():
     z = {"steuerung": None, "meldung": None}
     try:
         d = ra.hole(MC_URL)
-        z["steuerung"] = (int(d["status"]["time"]["counter"]), int(d["message"]["z"]), time.monotonic())
+        m = d["message"]
+        achsen = {k: int(m[k]) for k in ("x", "y", "r")}
+        achsen["t"] = int(m.get("t", 0))                         # extension field (roll), may be missing
+        z["steuerung"] = (int(d["status"]["time"]["counter"]), int(m["z"]), time.monotonic(), achsen)
     except Exception:
         pass
     try:
@@ -275,16 +297,27 @@ def kacheln_berechnen(seiten, verbunden, steuerung):
             ("STEUERUNG",) + steuerung, ("PI-TEMPERATUR",) + pi]
 
 
-def ueberfluessig(text):
-    """Lines of the details/network pages that are already shown in the large tiles or in the banner (or are empty)."""
-    return (text in ("--", "KEINE VERBINDUNG", "SONARE AN = AKKU DRAN", "Heartbeat frisch")
-            or text.startswith("Modus ") or text.startswith("LECK"))
+DETAIL_ZEILEN = 5                 # DETAILS and NETZ ALWAYS show exactly 5 lines (layout does not jump)
+DETAIL_PLATZHALTER = ("Innen -- hPa -- °C", "Wasser -- hPa -- °C", "Lage R -- N --", "Kurs --  Steig --",
+                      "ArduSub läuft --")
 
 
-def detail_zeilen(seite):
-    """The visible lines of a detail page (without header line, without duplicates)."""
-    z = [zeile for zeile in seite[1:] if not ueberfluessig(zeile[0])]
-    return z or [("(keine Daten)", ra.WEISS, ra.GRAU)]
+def detail_zeilen(seite, nr, verbunden):
+    """Exactly DETAIL_ZEILEN lines for DETAILS (nr 1) or NETZ (nr 2), connected or not (user request 11.12.: left
+    and right must not show 5/4 blocks one time and 1/3 the next). DETAILS: lines 1-5 of the page (mode is shown in
+    the tile TIEFE / MODUS), without connection the same lines with "--". NETZ: response time, sonar left/right,
+    Pi load, heartbeat; without connection "Antwortzeit --" (KEINE VERBINDUNG is shown in the tile ZUSTAND) and
+    "Heartbeat --"."""
+    grau = (ra.WEISS, ra.GRAU)
+    if nr == 1:
+        if verbunden:
+            return list(seite[1:1 + DETAIL_ZEILEN])
+        return [(t,) + grau for t in DETAIL_PLATZHALTER]
+    z = list(seite[1:1 + DETAIL_ZEILEN])
+    if not verbunden:
+        z[0] = ("Antwortzeit --",) + grau
+        z[4] = ("Heartbeat --",) + grau
+    return z
 
 
 def steuerung_bewerten(rate, z, armiert):
@@ -305,17 +338,37 @@ class Leser(threading.Thread):
         super().__init__(daemon=True, name="rov-leser")
         self.abgeben, self.halt = abgeben, threading.Event()
 
+    def pi_pingen(self):
+        """Ping the Pi every PI_TAKT_S without waiting (like the sonars in rov_anzeige.py). Counts failures in
+        a row. Via ra.subprocess so that the test bench can replace the ping."""
+        p = self.pi_ping
+        if p is not None and p.poll() is not None:
+            if p.returncode == 0:
+                self.pi_fehl, self.pi_je_ok = 0, True
+            else:
+                self.pi_fehl = min(self.pi_fehl + 1, 1000)
+            self.pi_ping = p = None
+        if p is None and time.monotonic() - self.pi_zeit >= PI_TAKT_S:
+            self.pi_zeit = time.monotonic()
+            try:
+                self.pi_ping = ra.subprocess.Popen(["ping", "-c", "1", "-W", "1", PI_HOST],
+                                                   stdout=ra.subprocess.DEVNULL, stderr=ra.subprocess.DEVNULL)
+            except OSError:
+                self.pi_ping = None
+
     def run(self):
         from gi.repository import GLib
         rov = ra.ROV()
+        self.pi_ping, self.pi_zeit, self.pi_fehl, self.pi_je_ok = None, -1e9, 0, False
         while not self.halt.is_set():
             t0 = time.monotonic()
             try:
+                self.pi_pingen()
                 w = rov.lies()
                 zustand = None if w is None else {"armiert": bool(w["armiert"]), "frisch": bool(w["frisch"]),
                                                   "volt": w.get("volt")}
                 extra = {"sonar": rov.sonar_an(), "sonar_bekannt": any(v is not None for v in rov.sonar.values()),
-                         "steuerung": None, "meldung": None}
+                         "steuerung": None, "meldung": None, "pi_fehl": self.pi_fehl, "pi_je_ok": self.pi_je_ok}
                 if w is not None:
                     extra.update(zusatz_lesen())
                 GLib.idle_add(self.abgeben, seiten_berechnen(w, rov) + (zustand, extra))
@@ -330,28 +383,57 @@ def gui(argv):
     gi.require_version("Gdk", "4.0")
     from gi.repository import Gdk, Gio, GLib, Gtk
 
-    css = ("window.rov-anzeige { background-color: #000000; }\n"
-           "flowboxchild { padding: 0; }\n"
-           "label.zeile { font-weight: bold; font-size: 15px; padding: 4px 6px; }\n"
-           "label.kachel-titel { color: #b0b0b0; font-size: 11px; font-weight: bold; padding: 2px 6px 0 6px; }\n"
-           "label.kachel { font-weight: bold; font-size: 21px; padding: 10px 8px; }\n"
-           "label.banner { font-weight: bold; font-size: 22px; padding: 12px; }\n"
-           "label.banner-rot { background-color: #ff0000; color: #ffffff; }\n"
-           "label.banner-orange { background-color: #ff8000; color: #000000; }\n"
-           "label.banner-gruen { background-color: #00a000; color: #ffffff; }\n"
-           "label.meldung { color: #c0c0c0; font-size: 13px; padding: 2px 6px; }\n"
-           "button.arm { font-weight: bold; font-size: 20px; padding: 10px 28px; background-image: none; }\n"
-           "button.armieren { background-color: #2a2a2a; color: #ffffff; border: 2px solid #00c000; }\n"
-           "button.disarm { background-color: #ff0000; color: #ffffff; border: 2px solid #ffffff; }\n"
-           "button.arm:disabled { background-color: #333333; color: #888888; border: 2px solid #555555; }\n"
-           "button.werkzeug { font-weight: bold; font-size: 14px; padding: 6px 14px; background-image: none;"
-           " background-color: #1c2a3a; color: #ffffff; border: 1px solid #5080b0; }\n"
-           "button.werkzeug:disabled { background-color: #222222; color: #777777; border: 1px solid #444444; }\n"
-           "label.armstatus { color: #ffffff; font-size: 14px; padding: 2px 6px; }\n"
-           "label.armstatus.gut { color: #00ff00; }\nlabel.armstatus.schlecht { color: #ff5050; }\n"
-           "label.armstatus.warte { color: #ffff00; }\n"
-           + "".join(f"label.fg-{h} {{ color: #{h}; }}\nlabel.bg-{h} {{ background-color: #{h}; }}\n"
-                     for h in sorted({css_farbe(f) for f in FARBEN})))
+    # Layout version 3.2 (11.12.2026, user request: uniform line spacing and sizes throughout,
+    # more compact): one grid (6 columns, 6 px spacing, 8 px margin), three font sizes (11 / 13 / 18 px),
+    # corner radius 6 px (areas) or 4 px (lines), heights: buttons and tile values 32 px, lines 20 px.
+    # The display colours from rov_anzeige.py stay in the logic; they are muted ONLY here in the CSS. The meaning
+    # stays: green good, yellow warning, orange old/uncertain, red danger/ARMED, grey neutral. Each background colour
+    # brings its own readable text colour (the rule comes AFTER the fg rules and wins).
+    hinten_neu = {css_farbe(ra.GRUEN): ("#3fb950", "#0b0f14"), css_farbe(ra.GELB): ("#f2cc60", "#0b0f14"),
+                  css_farbe(ra.ORANGE): ("#f0883e", "#0b0f14"), css_farbe(ra.ROT): ("#da3633", "#ffffff"),
+                  css_farbe(ra.GRAU): ("#2d333b", "#e6edf3"), css_farbe(ra.BLAU): ("#1c2b45", "#e6edf3"),
+                  css_farbe(ra.SCHWARZ): ("#0f1216", "#e6edf3"), css_farbe(ra.WEISS): ("#e6edf3", "#0b0f14")}
+    schrift_neu = {css_farbe(ra.GRUEN): "#3fb950", css_farbe(ra.GELB): "#f2cc60", css_farbe(ra.ORANGE): "#f0883e",
+                   css_farbe(ra.ROT): "#ff7b72", css_farbe(ra.GRAU): "#8b949e", css_farbe(ra.BLAU): "#79a3e0",
+                   css_farbe(ra.SCHWARZ): "#0b0f14", css_farbe(ra.WEISS): "#f0f3f6"}
+    farben = sorted({css_farbe(f) for f in FARBEN})
+    css = ("window.rov-anzeige { background-color: #0f1216; color: #e6edf3; }\n"
+           "label.nachfrage-titel { font-size: 18px; font-weight: bold; }\n"
+           # cards: tile, details, network - dark area with title and coloured content
+           "box.karte { background-color: #171b21; border: 1px solid #262c34; border-radius: 6px; padding: 4px; }\n"
+           "label.kachel-titel { color: #8b949e; font-size: 11px; font-weight: bold; padding: 0 4px;"
+           " min-height: 14px; }\n"
+           "label.kachel { font-weight: bold; font-size: 18px; padding: 0 8px; min-height: 30px;"
+           " border-radius: 4px; }\n"
+           "label.zeile { font-weight: bold; font-size: 13px; padding: 0 8px; min-height: 18px;"
+           " border-radius: 4px; }\n"
+           "#kopf { font-size: 13px; min-height: 20px; border-radius: 6px; }\n"
+           "#warnung { font-size: 18px; min-height: 30px; border-radius: 6px; }\n"
+           "label.banner { font-weight: bold; font-size: 18px; padding: 6px 12px; border-radius: 6px; }\n"
+           "label.banner-rot { background-color: #da3633; color: #ffffff; }\n"
+           "label.banner-orange { background-color: #f0883e; color: #0b0f14; }\n"
+           "label.banner-gruen { background-color: #238636; color: #ffffff; }\n"
+           "label.meldung { color: #8b949e; font-size: 13px; padding: 0 4px; }\n"
+           "label.armstatus { color: #e6edf3; font-size: 13px; padding: 0 10px; min-height: 28px;"
+           " background-color: #171b21; border: 1px solid #262c34; border-radius: 6px; }\n"
+           "label.armstatus.gut { color: #3fb950; }\nlabel.armstatus.schlecht { color: #ff7b72; }\n"
+           "label.armstatus.warte { color: #f2cc60; }\n"
+           "button.arm, button.werkzeug { font-weight: bold; min-height: 26px; padding: 0 16px; border-radius: 6px;"
+           " background-image: none; box-shadow: none; text-shadow: none; outline: none; }\n"
+           "button.arm { font-size: 18px; }\n"
+           "button.armieren { background-color: #21262d; color: #ffffff; border: 2px solid #3fb950; }\n"
+           "button.armieren:hover { background-color: #2a3038; }\n"
+           "button.disarm { background-color: #da3633; color: #ffffff; border: 2px solid #ffffff; }\n"
+           "button.disarm:hover { background-color: #e5484d; }\n"
+           "button.arm:disabled { background-color: #1a1e24; color: #6e7681; border: 2px solid #30363d; }\n"
+           "button.werkzeug { font-size: 13px; background-color: #1c2533; color: #e6edf3;"
+           " border: 2px solid #3d5a80; }\n"
+           "button.werkzeug:hover { background-color: #243247; }\n"
+           "button.werkzeug:disabled { background-color: #161b22; color: #6e7681; border: 2px solid #2a3038; }\n"
+           + "".join(f"label.fg-{h} {{ color: {schrift_neu.get(h, '#' + h)}; }}\n" for h in farben)
+           + "".join(f"label.bg-{h} {{ background-color: {hinten_neu.get(h, ('#' + h,))[0]};"
+                     + (f" color: {hinten_neu[h][1]};" if h in hinten_neu else "") + " }\n" for h in farben))
+    RASTER = 6                                          # spacing between all blocks (px)
 
     class Fenster(Gtk.ApplicationWindow):
         def __init__(self, app):
@@ -361,13 +443,17 @@ def gui(argv):
             self.zustand, self.zuletzt_armiert, self.extra = None, False, {}
             self.beschaeftigt, self.vorpruefung_zeit = None, None
             self.war_verbunden = False                         # ROV already reached once in this session?
-            self.mc_vorher, self.mc_rate, self.mc_z = None, None, None
+            self.mc_vorher, self.mc_rate, self.mc_z, self.mc_achsen = None, None, None, None
+            self.arm_nr = 0                                    # number of the running arm attempt (discard old ones)
             self.meldung_zaehler, self.meldung_text = None, ""
             self.aus = None                                    # shutdown/reboot: dict with "phase"
-            aussen = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            # One grid for everything (version 3.2): 6 equally wide columns. Tiles 2 columns each (3 x 2),
+            # arm button 2 + status line 4, tool buttons 2 each, details and network 3 columns each.
+            aussen = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=RASTER)
             for rand in ("top", "bottom", "start", "end"):
-                getattr(aussen, f"set_margin_{rand}")(6)
+                getattr(aussen, f"set_margin_{rand}")(8)
             self.warnung = self.etikett("KEINE DATEN - BILD ALT", ra.WEISS, ra.ROT)
+            self.warnung.set_name("warnung")                   # name instead of class: setze() replaces the classes
             self.warnung.set_visible(False)
             aussen.append(self.warnung)
             self.banner = Gtk.Label(label="", wrap=True, justify=Gtk.Justification.CENTER)
@@ -375,21 +461,21 @@ def gui(argv):
             self.banner.set_visible(False)
             aussen.append(self.banner)
             self.kopf = self.etikett("ROV-Anzeige  --:--:--", ra.WEISS, ra.BLAU)   # the only clock
+            self.kopf.set_name("kopf")
             aussen.append(self.kopf)
-            kachelgitter = Gtk.Grid(column_spacing=6, row_spacing=6, column_homogeneous=True)
+            raster = Gtk.Grid(column_spacing=RASTER, row_spacing=RASTER, column_homogeneous=True)
             self.kacheln = []
             for i, titel in enumerate(KACHELN):                # 3 columns x 2 rows
-                spalte = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+                spalte = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                spalte.add_css_class("karte")
                 t = Gtk.Label(label=titel, xalign=0)
                 t.set_css_classes(["kachel-titel"])
-                wert = Gtk.Label(label="--", xalign=0.5, wrap=True, justify=Gtk.Justification.CENTER)
+                wert = Gtk.Label(label="--", xalign=0.5, wrap=True, justify=Gtk.Justification.CENTER, vexpand=True)
                 wert.set_css_classes(self.klassen(ra.WEISS, ra.GRAU, "kachel"))
                 spalte.append(t)
                 spalte.append(wert)
-                kachelgitter.attach(spalte, i % 3, i // 3, 1, 1)
+                raster.attach(spalte, (i % 3) * 2, i // 3, 2, 1)
                 self.kacheln.append(wert)
-            aussen.append(kachelgitter)
-            armreihe = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
             self.armknopf = Gtk.Button(label="ARMIEREN")
             self.armknopf.set_css_classes(["arm", "armieren"])
             self.armknopf.set_sensitive(False)
@@ -399,41 +485,41 @@ def gui(argv):
             self.armknopf.set_focus_on_click(False)            # the keyboard control) must not trigger any button
             self.armstatus = Gtk.Label(label="warte auf Daten vom ROV", xalign=0, wrap=True, hexpand=True)
             self.armstatus.set_css_classes(["armstatus"])
-            armreihe.append(self.armknopf)
-            armreihe.append(self.armstatus)
-            aussen.append(armreihe)
-            werkzeuge = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            raster.attach(self.armknopf, 0, 2, 2, 1)
+            raster.attach(self.armstatus, 2, 2, 4, 1)
             self.werkzeug, self.klick_sperre = {}, {}
-            for name, text, tipp in (
+            for j, (name, text, tipp) in enumerate((
                     ("herunterfahren", "ROV herunterfahren …",
                      "Herunterfahren oder Neustart (mit Nachfrage). Danach zeigt das Fenster, wann der Akku ab ist."),
                     ("controller", "Controller starten", "Übersetzer für den Bluetooth-Controller an/aus"),
-                    ("tastatur", "Tastatursteuerung starten", "Tastatursteuerung starten (nie zugleich mit Controller)")):
+                    ("tastatur", "Tastatursteuerung starten", "Tastatursteuerung starten (nie zugleich mit Controller)"))):
                 k = Gtk.Button(label=text)
                 k.set_css_classes(["werkzeug"])
                 k.set_tooltip_text(tipp)
                 k.connect("clicked", self.werkzeug_klick, name)
                 k.set_focusable(False)                         # mouse ONLY (see arm button)
                 k.set_focus_on_click(False)
-                werkzeuge.append(k)
+                beschriftung = k.get_child()                   # narrow window: wrap instead of cutting off
+                if isinstance(beschriftung, Gtk.Label):
+                    beschriftung.set_wrap(True)
+                    beschriftung.set_justify(Gtk.Justification.CENTER)
+                raster.attach(k, j * 2, 3, 2, 1)
                 self.werkzeug[name] = k
                 self.klick_sperre[name] = 0.0
-            aussen.append(werkzeuge)
-            flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True, valign=Gtk.Align.START,
-                               max_children_per_line=2, min_children_per_line=1, column_spacing=8, row_spacing=8)
             self.etiketten = []
-            for nr in DETAIL_SEITEN:
+            for j, nr in enumerate(DETAIL_SEITEN):             # details | network, cards of equal height
                 spalte = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                spalte.add_css_class("karte")
                 titel = Gtk.Label(label=schoen(ra.SEITEN[nr]).upper(), xalign=0)
                 titel.set_css_classes(["kachel-titel"])
                 spalte.append(titel)
                 reihe = [self.etikett("--", ra.WEISS, ra.GRAU) for _ in range(ZEILEN - 1)]
                 for e in reihe:
+                    e.set_xalign(0)                            # list left-aligned
                     spalte.append(e)
-                flow.append(spalte)
-                spalte.get_parent().set_focusable(False)
+                raster.attach(spalte, j * 3, 4, 3, 1)
                 self.etiketten.append((nr, reihe))
-            aussen.append(flow)
+            aussen.append(raster)
             self.meldung = Gtk.Label(label="Letzte ROV-Meldung: --", xalign=0, wrap=True)
             self.meldung.set_css_classes(["meldung"])
             aussen.append(self.meldung)
@@ -478,8 +564,8 @@ def gui(argv):
                                             steuerung_bewerten(self.mc_rate, self.mc_z, armiert))
                 for e, (_, text, schrift, hinten) in zip(self.kacheln, kacheln):
                     self.setze(e, schoen(text), schrift, hinten, "kachel")
-                for nr, reihe in self.etiketten:                # details/network only, without duplicates
-                    zeilen = detail_zeilen(seiten[nr])
+                for nr, reihe in self.etiketten:                # details/network: always 5 lines
+                    zeilen = detail_zeilen(seiten[nr], nr, self.zustand is not None)
                     for i, e in enumerate(reihe):
                         if i < len(zeilen):
                             self.setze(e, *zeilen[i])
@@ -501,17 +587,34 @@ def gui(argv):
                     if alt:
                         ra.melde("WARNUNG: seit 4 s keine neuen Daten - Bild alt")
                     self.knopf_zeigen()
+                if self.aus is not None:                       # deadlines also when the reader hangs (review G4)
+                    self.aus_takt()
+                    self.banner_zeigen()
             except Exception:
                 ra.melde("FEHLER im Waechter\n" + traceback.format_exc(limit=4))
             return True
+
+        def pi_weg(self, streng=False):
+            """Pi gone: mavlink2rest does not answer AND PI_WEG_FEHLER pings in a row without answer.
+            If the ping never answered in this session (ping broken/blocked?), it is no proof:
+            strict (shutdown -> "Akku abziehen") then never gone, otherwise (banner) only mavlink2rest as before."""
+            if self.zustand is not None:
+                return False
+            if not self.extra.get("pi_je_ok"):
+                return not streng
+            return self.extra.get("pi_fehl", 0) >= PI_WEG_FEHLER
+
+        def pi_antwortet(self):
+            """The last ping to the Pi came back (and ping works in this session)."""
+            return bool(self.extra.get("pi_je_ok")) and self.extra.get("pi_fehl", 0) == 0
 
         # ---------------- Control and message ----------------
         def steuerung_rechnen(self):
             s = self.extra.get("steuerung") if self.zustand is not None else None
             if s is None:
-                self.mc_vorher, self.mc_rate, self.mc_z = None, None, None
+                self.mc_vorher, self.mc_rate, self.mc_z, self.mc_achsen = None, None, None, None
                 return
-            zaehler, z, t = s
+            zaehler, z, t, self.mc_achsen = s
             if self.mc_vorher is not None and t - self.mc_vorher[2] >= 0.5:
                 dz = zaehler - self.mc_vorher[0]
                 self.mc_rate = max(0.0, dz / (t - self.mc_vorher[2]))
@@ -558,13 +661,13 @@ def gui(argv):
                                       "nachsehen.)", "rot")
                 return
             if a is not None and a["phase"] == "fertig":
-                self.zeige_banner("✓ Sonare still – der Akku ist sehr wahrscheinlich ab. Bitte kurz nachsehen.",
-                                  "gruen")
+                self.zeige_banner("✓ Sonare still – der Akku ist sehr wahrscheinlich ab (oder das Kabel ist getrennt). "
+                                  "Bitte kurz nachsehen.", "gruen")
                 return
-            if a is not None and a["phase"] in ("runter", "neustart_weg", "neustart_zurueck", "senden"):
+            if a is not None and a["phase"] in ("runter", "nachwarten", "neustart_weg", "neustart_zurueck", "senden"):
                 self.zeige_banner(a["banner"], "orange")
                 return
-            if self.zustand is None and self.extra.get("sonar"):
+            if self.pi_weg() and self.extra.get("sonar"):
                 if self.war_verbunden:
                     self.zeige_banner("PI NICHT ERREICHBAR – ABER DER AKKU HÄNGT NOCH DRAN\nDie Sonare antworten. "
                                       "Soll das ROV aus sein: Akku jetzt abziehen.", "rot")
@@ -576,31 +679,46 @@ def gui(argv):
 
         # ---------------- Shutdown / reboot ----------------
         def aus_takt(self):
-            """Every second (from zeigen()): advance the phases of the shutdown."""
+            """From zeigen() (1/s) and wache() (2/s): advance the phases of the shutdown. Purely time-based,
+            so calling it several times is harmless. "Pi gone" = pi_weg() (ping), not just mavlink2rest gone."""
             a = self.aus
             if a is None:
                 return
-            jetzt, weg = time.monotonic(), self.zustand is None
-            if a["phase"] == "runter":
-                if weg:
-                    a["weg_zaehler"] += 1
+            jetzt, weg = time.monotonic(), self.pi_weg(streng=True)
+            if a["phase"] == "senden":
+                if jetzt - a["seit"] > SENDEN_FRIST_S:         # the answer to the POST never came (review G4)
+                    self.status("Herunterfahren: keine Antwort auf den Befehl – ROV nicht hart abschalten, "
+                                "Zustand ansehen", "schlecht")
+                    self.aus = None
+            elif a["phase"] in ("runter", "nachwarten") and not weg and jetzt - a["befehl_seit"] > AUS_WARTE_S:
+                # overall deadline from the command - does NOT restart with a flapping ping (review 2, G1)
+                if not self.extra.get("pi_je_ok"):
+                    self.status("Herunterfahren: Ping zum Pi ging in dieser Sitzung nie – das Fenster kann nicht "
+                                "sehen, ob er aus ist. LEDs am Pi ansehen, erst dann Akku ab.", "schlecht")
                 else:
-                    a["weg_zaehler"] = 0
-                if a["weg_zaehler"] >= 2:
-                    ra.melde("Herunterfahren: Pi antwortet nicht mehr")
+                    self.status("Befehl angenommen, aber der Pi antwortet nach 90 s noch – nicht hart abschalten, "
+                                "LEDs am Pi ansehen", "schlecht")
+                self.aus = None
+            elif a["phase"] == "runter":
+                if weg:
+                    ra.melde("Herunterfahren: Pi antwortet nicht mehr (Ping) - noch %d s warten" % PI_NACHWARTEN_S)
+                    a.update(phase="nachwarten", seit=jetzt,
+                             banner="Der Pi ist aus – noch %d s warten, dann den Akku abziehen …" % PI_NACHWARTEN_S)
+            elif a["phase"] == "nachwarten":
+                if not weg:                                    # Pi answers again after all: back to "runter"
+                    a.update(phase="runter", banner="Das ROV fährt herunter – bitte warten (bis 90 s) …")
+                elif jetzt - a["seit"] >= PI_NACHWARTEN_S:
+                    ra.melde("Herunterfahren: Pi aus - Akku abziehen")
                     a.update(phase="akku", seit=jetzt, still_seit=None)
                     self.status("ROV ist heruntergefahren – jetzt den Akku abziehen", "warte")
-                elif jetzt - a["seit"] > AUS_WARTE_S:
-                    self.status("Befehl angenommen, aber das ROV antwortet nach 90 s noch – nicht hart abschalten, "
-                                "LEDs am Pi ansehen", "schlecht")
-                    self.aus = None
             elif a["phase"] == "akku":
+                if self.zustand is not None or self.pi_antwortet():   # Pi back again (e.g. switched on again)
+                    self.aus = None
+                    self.status("")                            # old battery note gone (review G8)
+                    return
                 if not a["sonar_vorher"]:
                     if jetzt - a["seit"] > 120:
                         self.aus = None
-                    return
-                if not weg:                                    # ROV is back after all (e.g. switched on again)
-                    self.aus = None
                     return
                 if self.extra.get("sonar"):
                     a["still_seit"] = None
@@ -624,7 +742,7 @@ def gui(argv):
                     self.status("Neustart angenommen, aber das ROV ging nicht weg – nachsehen", "schlecht")
                     self.aus = None
             elif a["phase"] == "neustart_zurueck":
-                if not weg and self.zustand["frisch"]:
+                if self.zustand is not None and self.zustand["frisch"] and self.pi_antwortet():
                     self.status("Das ROV ist wieder da ✓ (Dienste brauchen evtl. noch ein paar Sekunden)", "gut")
                     self.aus = None
                 elif jetzt - a["seit"] > NEUSTART_WARTE_S:
@@ -633,7 +751,7 @@ def gui(argv):
             self.werkzeuge_zeigen()
 
         def herunterfahren_fragen(self):
-            if self.aus is not None or not self.frisch() or self.zustand["armiert"]:
+            if self.aus is not None or self.beschaeftigt is not None or not self.frisch() or self.zustand["armiert"]:
                 return
             v = self.zustand.get("volt")
             akku = "--" if v is None else ra.zahl(v, 2)
@@ -641,31 +759,25 @@ def gui(argv):
             if TEST_ANTWORT_AUS is not None:
                 GLib.timeout_add(300, lambda: self.aus_antwort(TEST_ANTWORT_AUS))
                 return
-            dialog = Gtk.AlertDialog(message="Was soll das ROV tun?",
-                                     detail=f"Es läuft und ist nicht armiert. Akku: {akku} V.\n\n"
-                                            "Herunterfahren – danach den Akku abziehen (das Fenster zeigt, wann).\n"
-                                            "Neustart – es kommt von allein wieder.\n\nBeides nicht im Wasser.",
-                                     buttons=["Abbrechen", "Neustart", "Herunterfahren"], cancel_button=0,
-                                     default_button=0, modal=True)
-
-            def fertig(d, ergebnis):
-                try:
-                    wahl = d.choose_finish(ergebnis)
-                except GLib.Error:
-                    wahl = 0
-                self.aus_antwort(wahl)
-            dialog.choose(self, None, fertig)
+            self.nachfrage("Was soll das ROV tun?",
+                           f"Es läuft und ist nicht armiert. Akku: {akku} V.\n\n"
+                           "Herunterfahren – danach den Akku abziehen (das Fenster zeigt, wann).\n"
+                           "Neustart – es kommt von allein wieder.\n\nBeides nicht im Wasser.",
+                           ["Abbrechen", "Neustart", "Herunterfahren"], self.aus_antwort)
 
         def aus_antwort(self, wahl):
             if wahl not in (1, 2):
                 ra.melde("Herunterfahren: abgebrochen")
                 return False
-            if self.aus is not None or not self.frisch() or self.zustand["armiert"]:
-                self.status("nicht ausgeführt: ROV ist armiert oder meldet sich nicht frisch", "schlecht")
+            if (self.aus is not None or self.beschaeftigt is not None or not self.frisch()
+                    or self.zustand["armiert"]):
+                self.status("nicht ausgeführt: ROV ist armiert, Armieren läuft oder es meldet sich nicht frisch",
+                            "schlecht")
                 return False
             typ = "poweroff" if wahl == 2 else "reboot"
-            self.aus = {"phase": "senden", "typ": typ, "seit": time.monotonic(), "weg_zaehler": 0,
-                        "sonar_vorher": bool(self.extra.get("sonar")), "banner": "Befehl wird gesendet …"}
+            sonar_vorher = bool(self.extra.get("sonar"))
+            self.aus = {"phase": "senden", "typ": typ, "seit": time.monotonic(),
+                        "sonar_vorher": sonar_vorher, "banner": "Befehl wird gesendet …"}
             self.status("Befehl wird gesendet …", "warte")
             self.werkzeuge_zeigen()
             self.banner_zeigen()
@@ -673,28 +785,32 @@ def gui(argv):
             def senden():
                 try:
                     aus_befehl(typ)
-                    GLib.idle_add(self.aus_gesendet, True, "")
+                    GLib.idle_add(self.aus_gesendet, True, "", typ, sonar_vorher)
                 except Exception as e:
-                    GLib.idle_add(self.aus_gesendet, False, str(e))
+                    GLib.idle_add(self.aus_gesendet, False, str(e), typ, sonar_vorher)
             threading.Thread(target=senden, daemon=True, name="herunterfahren").start()
             return False
 
-        def aus_gesendet(self, ok, fehler):
+        def aus_gesendet(self, ok, fehler, typ, sonar_vorher):
             a = self.aus
             if a is None:
-                return False
+                if not ok:
+                    return False
+                # answer came only after SENDEN_FRIST_S (review 2, G9): the Pi shuts down anyway -> resume the sequence
+                ra.melde("Herunterfahren: Antwort kam spaet - Ablauf wieder aufgenommen")
+                a = self.aus = {"typ": typ, "sonar_vorher": sonar_vorher}
             if not ok:
                 ra.melde("Herunterfahren: Befehl fehlgeschlagen: " + fehler)
                 self.status("Das hat nicht geklappt: %s – ROV bitte nicht hart abschalten" % fehler[:120], "schlecht")
                 self.aus = None
             elif a["typ"] == "poweroff":
                 ra.melde("Herunterfahren: Befehl angenommen (poweroff)")
-                a.update(phase="runter", seit=time.monotonic(),
+                a.update(phase="runter", seit=time.monotonic(), befehl_seit=time.monotonic(),
                          banner="Das ROV fährt herunter – bitte warten (bis 90 s) …")
                 self.status("ROV fährt herunter …", "warte")
             else:
                 ra.melde("Herunterfahren: Befehl angenommen (reboot)")
-                a.update(phase="neustart_weg", seit=time.monotonic(),
+                a.update(phase="neustart_weg", seit=time.monotonic(), befehl_seit=time.monotonic(),
                          banner="Das ROV startet neu – bitte warten …")
                 self.status("ROV startet neu …", "warte")
             self.werkzeuge_zeigen()
@@ -715,22 +831,33 @@ def gui(argv):
             jetzt = time.monotonic()
             ctl, tas = laeuft("controller"), laeuft("tastatur")
             armiert = self.zustand["armiert"] if self.frisch() else self.zuletzt_armiert
+            arm_laeuft = self.beschaeftigt is not None         # pre-arm check/confirmation/sending: all quiet (H1)
             if self.aus is not None:
                 aus_text, aus_aktiv = "Herunterfahren läuft …", False
+            elif arm_laeuft:
+                aus_text, aus_aktiv = "Herunterfahren (Armieren läuft)", False
             elif armiert:
                 aus_text, aus_aktiv = "Herunterfahren (erst DISARM)", False
             elif not self.frisch():
                 aus_text, aus_aktiv = "Herunterfahren (ROV nicht da)", False
             else:
                 aus_text, aus_aktiv = "ROV herunterfahren …", True
-            soll = {
-                "herunterfahren": (aus_text, aus_aktiv),
-                "controller": ("Controller beenden" if ctl else
-                               ("Controller (Tastatur läuft)" if tas else "Controller starten"), ctl or not tas),
-                "tastatur": ("Tastatursteuerung läuft" if tas else
-                             ("Tastatur (Controller läuft)" if ctl else "Tastatursteuerung starten"),
-                             not tas and not ctl),
-            }
+            # never start while ARMED (new pad registration -> z = 0 danger, review M4); stopping still works.
+            sperre = arm_laeuft or armiert
+            if ctl:
+                ctl_text, ctl_aktiv = "Controller beenden", not arm_laeuft
+            elif tas:
+                ctl_text, ctl_aktiv = "Controller (Tastatur läuft)", False
+            else:
+                ctl_text, ctl_aktiv = ("Controller (erst DISARM)" if armiert else "Controller starten"), not sperre
+            if tas:
+                tas_text, tas_aktiv = "Tastatursteuerung läuft", False
+            elif ctl:
+                tas_text, tas_aktiv = "Tastatur (Controller läuft)", False
+            else:
+                tas_text, tas_aktiv = ("Tastatur (erst DISARM)" if armiert else "Tastatursteuerung starten"), not sperre
+            soll = {"herunterfahren": (aus_text, aus_aktiv), "controller": (ctl_text, ctl_aktiv),
+                    "tastatur": (tas_text, tas_aktiv)}
             for name, (text, aktiv) in soll.items():
                 k = self.werkzeug[name]
                 aktiv = aktiv and jetzt >= self.klick_sperre[name]
@@ -743,9 +870,24 @@ def gui(argv):
             jetzt = time.monotonic()
             if jetzt < self.klick_sperre[name]:
                 return
-            self.klick_sperre[name] = jetzt + KLICK_SPERRE_S
             if name == "herunterfahren":
+                self.klick_sperre[name] = jetzt + KLICK_SPERRE_S
                 self.herunterfahren_fragen()
+                self.werkzeuge_zeigen()
+                return
+            for n in ("controller", "tastatur"):               # shared lockout: never both in the start gap
+                self.klick_sperre[n] = jetzt + KLICK_SPERRE_S
+            # look again on click (label up to 1 s old; start_controller.sh is a toggle, review M4)
+            ctl, tas = laeuft("controller"), laeuft("tastatur")
+            armiert = self.zustand["armiert"] if self.frisch() else self.zuletzt_armiert
+            erwartet = {"controller": "Controller beenden" if ctl else "Controller starten",
+                        "tastatur": "Tastatursteuerung starten"}[name]
+            laeuft_schon = ctl if name == "controller" else tas
+            andere = tas if name == "controller" else ctl
+            starten = not laeuft_schon
+            if (self.werkzeug[name].get_label() != erwartet or andere or self.beschaeftigt is not None
+                    or (starten and armiert) or (name == "tastatur" and tas)):
+                ra.melde("Werkzeug-Knopf: %s nicht ausgefuehrt (Zustand geaendert)" % name)
                 self.werkzeuge_zeigen()
                 return
             ra.melde("Werkzeug-Knopf: %s -> %s" % (name, PROGRAMME[name]))
@@ -766,6 +908,9 @@ def gui(argv):
             armiert = self.zustand["armiert"] if self.frisch() else self.zuletzt_armiert
             if armiert:
                 text, klassen, aktiv = "DISARM", ["arm", "disarm"], True        # disarm always works
+                if self.frisch() and self.armstatus.get_label() in (            # start with the ROV armed
+                        "warte auf Daten vom ROV", "keine frischen Daten vom ROV – Armieren gesperrt"):
+                    self.status("ARMIERT – zum Stoppen DISARM drücken", "gut")
             else:
                 text = {"pruefe": "PRÜFE …", "sende": "ARMIERE …", "frage": "ARMIEREN?"}.get(self.beschaeftigt,
                                                                                            "ARMIEREN")
@@ -792,84 +937,190 @@ def gui(argv):
         def arm_klick(self, _knopf):
             if self.armknopf.get_label() == "DISARM":
                 ra.melde("Arm-Knopf: DISARM geklickt")
+                self.arm_nr += 1                               # a running pre-arm check/confirmation becomes invalid
+                self.beschaeftigt, self.vorpruefung_zeit = None, None
                 self.status("DISARM gesendet …", "warte")
                 threading.Thread(target=self.disarm_lauf, daemon=True, name="disarm").start()
                 return
             if self.beschaeftigt is not None or not self.frisch() or self.aus is not None:
                 return
             ra.melde("Arm-Knopf: ARMIEREN geklickt - Vorpruefung")
-            self.beschaeftigt = "pruefe"
+            self.arm_nr += 1
+            nr = self.arm_nr
+            self.beschaeftigt, self.vorpruefung_zeit = "pruefe", None
             self.status("Vorprüfung läuft (einige Sekunden) – Controller nicht anfassen …", "warte")
             self.knopf_zeigen()
-            threading.Thread(target=lambda: GLib.idle_add(self.vorpruefung_fertig, *vorpruefung()),
-                             daemon=True, name="vorpruefung").start()
+            self.werkzeuge_zeigen()
 
-        def vorpruefung_fertig(self, ok, text):
+            def pruefen():                                     # every error ends as "not passed" (G5)
+                try:
+                    ergebnis = vorpruefung()
+                except Exception as e:
+                    ergebnis = (False, "Vorprüfung fehlgeschlagen (%s) – nicht armiert" % e)
+                GLib.idle_add(self.vorpruefung_fertig, nr, *ergebnis)
+            threading.Thread(target=pruefen, daemon=True, name="vorpruefung").start()
+
+        def vorpruefung_fertig(self, nr, ok, text):
+            if nr != self.arm_nr or self.beschaeftigt != "pruefe":
+                ra.melde("Arm-Knopf: altes Vorpruefungs-Ergebnis verworfen")
+                return False
             ra.melde("Arm-Knopf: " + text)
             if not ok:
                 self.beschaeftigt = None
                 self.status(text, "schlecht")
                 self.knopf_zeigen()
+                self.werkzeuge_zeigen()
                 return False
             self.vorpruefung_zeit = time.monotonic()
             self.beschaeftigt = "frage"
             self.status("Vorprüfung bestanden – bitte bestätigen", "gut")
             self.knopf_zeigen()
+            self.werkzeuge_zeigen()
             if TEST_ANTWORT is not None:
-                GLib.timeout_add(300, lambda: self.antwort(TEST_ANTWORT))
+                GLib.timeout_add(300, lambda: self.antwort(TEST_ANTWORT, nr))
                 return False
-            dialog = Gtk.AlertDialog(message="Jetzt armieren?",
-                                     detail="Vorprüfung bestanden. Danach reagieren die Motoren auf den Controller.",
-                                     buttons=["Nein", "Ja, armieren"], cancel_button=0, default_button=0, modal=True)
-
-            def fertig(d, ergebnis):
-                try:
-                    wahl = d.choose_finish(ergebnis)
-                except GLib.Error:
-                    wahl = 0
-                self.antwort(wahl)
-            dialog.choose(self, None, fertig)
+            hinweis = text.split(" – Hinweise: ", 1)[1] if " – Hinweise: " in text else ""
+            try:
+                self.nachfrage("Jetzt armieren?",
+                               "Vorprüfung bestanden. Danach reagieren die Motoren auf den Controller."
+                               + ("\n\nHinweise der Vorprüfung (bitte ansehen):\n" + hinweis if hinweis else ""),
+                               ["Nein", "Ja, armieren"], lambda wahl: self.antwort(wahl, nr))
+            except Exception as e:                             # nothing may get stuck in "frage"
+                ra.melde("Arm-Knopf: Nachfrage nicht moeglich\n" + traceback.format_exc(limit=4))
+                self.antwort(0, nr)
+                self.status("Nachfrage-Fenster ging nicht auf (%s) – nicht armiert" % e, "schlecht")
             return False
 
-        def antwort(self, wahl):
+        def nachfrage(self, titel, text, knoepfe, rueckruf):
+            """Own small confirmation window: buttons mouse ONLY (not focusable), so that space/arrow keys
+            of the keyboard control trigger nothing (review M3). Closing = button 0. rueckruf(wahl) exactly once."""
+            w = Gtk.Window(title=titel, transient_for=self, modal=True, resizable=False)
+            w.add_css_class("rov-anzeige")
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            for rand in ("top", "bottom", "start", "end"):
+                getattr(box, f"set_margin_{rand}")(14)
+            kopf = Gtk.Label(label=titel, xalign=0)
+            kopf.add_css_class("nachfrage-titel")
+            box.append(kopf)
+            box.append(Gtk.Label(label=text, xalign=0, wrap=True, max_width_chars=60))
+            reihe = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, homogeneous=True)
+            erledigt = []
+
+            def waehle(wahl, zu=True):
+                if erledigt:
+                    return
+                erledigt.append(wahl)
+                if zu:                                         # with the close cross GTK closes the window itself
+                    w.destroy()
+                rueckruf(wahl)
+
+            alle = []
+            for i, beschriftung in enumerate(knoepfe):
+                k = Gtk.Button(label=beschriftung)
+                k.set_css_classes(["werkzeug"])
+                k.set_focusable(False)
+                k.set_focus_on_click(False)
+                k.set_sensitive(False)                         # only after 1 s: no click-through (review 2, G8)
+                k.connect("clicked", lambda _k, i=i: waehle(i))
+                reihe.append(k)
+                alle.append(k)
+            box.append(reihe)
+            w.set_child(box)
+            w.connect("close-request", lambda _w: (waehle(0, zu=False), False)[1])
+
+            def freigeben():
+                if not erledigt:
+                    for k in alle:
+                        k.set_sensitive(True)
+                return False
+            GLib.timeout_add(NACHFRAGE_SPERRE_MS, freigeben)
+            w.present()
+
+        def steuerung_ruhig(self):
+            """On "Yes" once more (review H1): control commands arrive fresh and z is at rest (500).
+            Returns None if everything is fine, otherwise the reason."""
+            s = self.extra.get("steuerung") if self.zustand is not None else None
+            if s is None or time.monotonic() - s[2] > MC_FRISCH_S:
+                return "keine frischen Steuerbefehle von Cockpit"
+            if self.mc_rate is None or self.mc_rate < MIN_RATE:
+                return "Steuerbefehle kommen nicht an (Rate zu klein)"
+            if self.mc_z is None or abs(self.mc_z - Z_RUHE) > Z_TOLERANZ:
+                return f"z = {self.mc_z} statt {Z_RUHE} (z = 0 wäre Vollgas abwärts)"
+            a = self.mc_achsen or {}                           # review 2, M1: all axes that drive the motors
+            schief = [f"{k} = {a.get(k)}" for k in ("x", "y", "r", "t")
+                      if a.get(k) is None or abs(a[k]) > ACHSEN_TOLERANZ]
+            if schief:
+                return "Steuerung nicht in Ruhe: " + ", ".join(schief) + " (Stick/Taste losgelassen?)"
+            return None
+
+        def antwort(self, wahl, nr):
+            if nr != self.arm_nr or self.beschaeftigt != "frage":   # outdated confirmation (e.g. after DISARM)
+                ra.melde("Arm-Knopf: veraltete Antwort verworfen")
+                return False
             self.beschaeftigt = None
             if wahl != 1:
                 ra.melde("Arm-Knopf: Nachfrage mit Nein beantwortet")
                 self.status("nicht armiert (Nein)")
                 self.knopf_zeigen()
+                self.werkzeuge_zeigen()
                 return False
             zu_alt = self.vorpruefung_zeit is None or time.monotonic() - self.vorpruefung_zeit > VORPRUEFUNG_GILT_S
             if not self.frisch() or self.zustand["armiert"] or zu_alt or self.aus is not None:
-                self.status("nicht armiert: Zustand geändert oder Vorprüfung älter als 60 s – bitte neu", "schlecht")
+                self.status("nicht armiert: Zustand geändert oder Vorprüfung älter als %d s – bitte neu"
+                            % VORPRUEFUNG_GILT_S, "schlecht")
                 self.knopf_zeigen()
+                self.werkzeuge_zeigen()
+                return False
+            grund = self.steuerung_ruhig()
+            if grund is not None:
+                ra.melde("Arm-Knopf: beim Ja abgelehnt: " + grund)
+                self.status("nicht armiert: " + grund + " – bitte neu prüfen", "schlecht")
+                self.knopf_zeigen()
+                self.werkzeuge_zeigen()
                 return False
             self.beschaeftigt = "sende"
             self.status("Arm-Befehl gesendet – warte auf ArduSub …", "warte")
             self.knopf_zeigen()
-            threading.Thread(target=self.arm_lauf, daemon=True, name="armieren").start()
+            threading.Thread(target=self.arm_lauf, args=(nr,), daemon=True, name="armieren").start()
             return False
 
-        def arm_lauf(self):
+        def arm_lauf(self, nr):
+            fehler = None
             try:
                 arm_befehl(True)
-                ra.melde("Arm-Knopf: ARM-Befehl gesendet (ohne Force)")
-            except Exception as e:
-                GLib.idle_add(self.arm_ende, "Senden fehlgeschlagen: %s – nicht armiert" % e, "schlecht")
-                return
+            except Exception as e:                             # may have arrived anyway (timeout) -> watch
+                fehler = str(e)
+            ra.melde("Arm-Knopf: ARM-Befehl gesendet (ohne Force)" if fehler is None else
+                     "Arm-Knopf: Senden meldet Fehler: %s - beobachte trotzdem" % fehler)
             ende = time.monotonic() + ARM_WARTE_S
             while time.monotonic() < ende:
                 z = self.zustand
                 if z is not None and z["armiert"]:
-                    GLib.idle_add(self.arm_ende, "ARMIERT – zum Stoppen DISARM drücken", "gut")
+                    GLib.idle_add(self.arm_ende, nr, "ARMIERT – zum Stoppen DISARM drücken", "gut")
                     return
                 time.sleep(0.2)
-            GLib.idle_add(self.arm_ende, "ArduSub hat NICHT armiert (" + arm_grund() + ")", "schlecht")
+            if fehler is not None:
+                GLib.idle_add(self.arm_ende, nr, "Senden fehlgeschlagen (%s) – ROV meldet nicht armiert" % fehler[:120],
+                              "schlecht")
+                return
+            GLib.idle_add(self.arm_ende, nr, "ArduSub hat NICHT armiert (" + arm_grund() + ")", "schlecht")
 
-        def arm_ende(self, text, art):
+        def arm_ende(self, nr, text, art):
             ra.melde("Arm-Knopf: " + text)
+            if nr != self.arm_nr:                              # DISARM clicked in the meantime: only report
+                return False
             self.beschaeftigt = None
             self.status(text, art)
             self.knopf_zeigen()
+            self.werkzeuge_zeigen()
+            return False
+
+        def disarm_ende(self, text, art):
+            """End of the DISARM run: does NOT change beschaeftigt (that belongs to the arm attempt)."""
+            ra.melde("Arm-Knopf: " + text)
+            self.status(text, art)
+            self.knopf_zeigen()
+            self.werkzeuge_zeigen()
             return False
 
         def disarm_lauf(self):
@@ -882,10 +1133,10 @@ def gui(argv):
                 while time.monotonic() < ende:
                     z = self.zustand
                     if z is not None and z["frisch"] and not z["armiert"]:
-                        GLib.idle_add(self.arm_ende, "DISARMIERT", "gut")
+                        GLib.idle_add(self.disarm_ende, "DISARMIERT", "gut")
                         return
                     time.sleep(0.1)
-            GLib.idle_add(self.arm_ende, "DISARM NICHT BESTÄTIGT – sofort in Cockpit disarmen!", "schlecht")
+            GLib.idle_add(self.disarm_ende, "DISARM NICHT BESTÄTIGT – sofort in Cockpit disarmen!", "schlecht")
 
     class App(Gtk.Application):
         def __init__(self):

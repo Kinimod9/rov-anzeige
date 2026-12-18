@@ -398,7 +398,7 @@ the display window; its log goes to `controller_bruecke.log` in the same folder.
 - **Pre-arm check:** used before arming on the author's ROV since November 2026.
 - **Display window:** the page logic has been shown on the vehicle since November 2026. The arm
   button, the shutdown inside the window, the tiles and the tool buttons were added in December
-  2026 and have so far been tested **only with a simulated vehicle** (real GTK window, stand-ins
+  2026 and were first tested **only with a simulated vehicle** (real GTK window, stand-ins
   for BlueOS, the arm/shutdown commands and the sonars; buttons clicked through the accessibility
   interface): arming only after a passed check and "Yes", one command per click, disarm retries,
   shutdown until "Sonars silent", reboot, tiles, banners, mouse-only buttons. Since 2026-12-11
@@ -415,6 +415,15 @@ the display window; its log goes to `controller_bruecke.log` in the same folder.
   It showed one display bug, fixed the same day: without any `MANUAL_CONTROL` from Cockpit the
   CONTROL INPUT tile stayed at "…" instead of **NO COMMANDS** (arming was already refused in
   that case). The test bench now models this case as the vehicle really answers.
+- **Buttons with the real vehicle (2026-12-18, on land):** the buttons were clicked in the real
+  window while a separate read-only logger watched the vehicle every 2 s. ARM without any
+  control input from Cockpit: the pre-arm check refused and nothing was sent. "Start
+  controller": `MANUAL_CONTROL` arrived at 25 per second with all axes neutral (z = 500). ARM:
+  check passed, question, "Yes", one arm command (no force); the vehicle reported armed about 1 s
+  later. DISARM: disarmed at once. "Stop controller". Shutdown: command accepted, the Pi stopped
+  answering ping 20 s later, the battery reminder came 10 s after that, and the sonars went
+  silent when the battery was unplugged. Not yet tried on the real vehicle: the keyboard-control
+  button and reboot.
 
 ## Files
 

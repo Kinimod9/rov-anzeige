@@ -13,8 +13,9 @@ LAYOUT (top to bottom)
   LEAK, DEPTH/MODE, PI TEMPERATURE - text and colour 1:1 from the overview page of rov_anzeige.py (same
   thresholds: battery green from 15.2 V, yellow from 14.4 V, otherwise red; Pi yellow from 70, red from 80 degrees) -
   and CONTROL: do control commands (MANUAL_CONTROL from Cockpit) reach the ROV? "kommt an (25/s)" green; "KEINE BEFEHLE"
-  orange (controller off or Cockpit forwarding off, see 04.12.); disarmed with z = 0 red "z = 0 - NICHT ARMIEREN"
-  (z = 0 means full throttle downwards, incident 22.10.).
+  orange (controller off or Cockpit forwarding off, see 04.12.; since 18.12. also when Cockpit has not sent anything
+  since the ROV started); disarmed with z = 0 red "z = 0 - NICHT ARMIEREN" (z = 0 means full throttle downwards,
+  incident 22.10.).
 - Arm button with status line (see below).
 - Buttons: shut down ROV / controller / keyboard control.
 - Below: DETAILS and NETWORK (texts/colours UNCHANGED from rov_anzeige.py 4.1, ROV.lies() and ZEICHNER), but WITHOUT
@@ -143,6 +144,9 @@ MC_FRISCH_S = 2.5                 # on "Yes": last MANUAL_CONTROL sample at most
 FERTIG_ZEIGEN_S = 20              # the green "battery off" banner stays this long
 AKKU_BANNER_MAX_S = 1800          # the red "JETZT AKKU ABZIEHEN" ends at the latest after this (like the script)
 MIN_RATE = 2.0                    # MANUAL_CONTROL per second, below this "KEINE BEFEHLE"
+MC_FEHLT_S = 3.0                  # ROV connected but NO MANUAL_CONTROL entry at all (Cockpit has not sent anything
+                                  # since the ROV started; mavlink2rest then answers "None") for this long -> also
+                                  # "KEINE BEFEHLE" (18.12.2026, seen on the real ROV: before, "…" stayed forever)
 TEST_ANTWORT = None               # test bench only: arm confirmation 1 = "Yes", 0 = "No" instead of dialog
 TEST_ANTWORT_AUS = None           # test bench only: 0 cancel, 1 reboot, 2 shut down instead of dialog
 
@@ -358,9 +362,12 @@ def detail_zeilen(seite, nr, verbunden):
     return z
 
 
-def steuerung_bewerten(rate, z, armiert):
-    """(text, schrift, hinten) for the STEUERUNG tile."""
+def steuerung_bewerten(rate, z, armiert, fehlt_s=0.0):
+    """(text, schrift, hinten) for the STEUERUNG tile. fehlt_s: how long the ROV has been connected without any
+    MANUAL_CONTROL entry (0 = entry present or ROV not connected)."""
     if rate is None:
+        if fehlt_s >= MC_FEHLT_S:
+            return "KEINE BEFEHLE", ra.SCHWARZ, ra.ORANGE
         return "…", ra.WEISS, ra.GRAU
     if rate < MIN_RATE:
         return "KEINE BEFEHLE", ra.SCHWARZ, ra.ORANGE
@@ -483,6 +490,7 @@ def gui(argv):
             self.beschaeftigt, self.vorpruefung_zeit = None, None
             self.war_verbunden = False                         # ROV already reached once in this session?
             self.mc_vorher, self.mc_rate, self.mc_z, self.mc_achsen = None, None, None, None
+            self.mc_fehlt_seit = None                          # ROV there but no MANUAL_CONTROL entry: since when
             self.arm_nr = 0                                    # number of the running arm attempt (discard old ones)
             self.meldung_zaehler, self.meldung_text = None, ""
             self.aus = None                                    # shutdown/reboot: dict with "phase"
@@ -617,8 +625,9 @@ def gui(argv):
                 self.knopf_zeigen()
                 self.setze(self.kopf, *kopf)
                 armiert = bool(self.zustand and self.zustand["armiert"])
+                fehlt_s = 0.0 if self.mc_fehlt_seit is None else time.monotonic() - self.mc_fehlt_seit
                 kacheln = kacheln_berechnen(seiten, self.zustand is not None,
-                                            steuerung_bewerten(self.mc_rate, self.mc_z, armiert))
+                                            steuerung_bewerten(self.mc_rate, self.mc_z, armiert, fehlt_s))
                 for e, (_, text, schrift, hinten) in zip(self.kacheln, kacheln):
                     self.setze(e, schoen(text), schrift, hinten, "kachel")
                 for nr, reihe in self.etiketten:                # details/network: always 5 lines
@@ -670,7 +679,12 @@ def gui(argv):
             s = self.extra.get("steuerung") if self.zustand is not None else None
             if s is None:
                 self.mc_vorher, self.mc_rate, self.mc_z, self.mc_achsen = None, None, None, None
+                if self.zustand is None:
+                    self.mc_fehlt_seit = None
+                elif self.mc_fehlt_seit is None:
+                    self.mc_fehlt_seit = time.monotonic()
                 return
+            self.mc_fehlt_seit = None
             zaehler, z, t, self.mc_achsen = s
             if self.mc_vorher is not None and t - self.mc_vorher[2] >= 0.5:
                 dz = zaehler - self.mc_vorher[0]

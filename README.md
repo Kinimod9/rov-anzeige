@@ -172,7 +172,7 @@ it measures how many `MANUAL_CONTROL` messages from Cockpit arrive per second.
 | Tile text | Meaning |
 |---|---|
 | **arriving (25/s)** green | commands arrive, about 25 per second |
-| **NO COMMANDS** orange | no commands – gamepad off, or Cockpit has switched its joystick forwarding off (move a stick or click the gamepad icon in Cockpit) |
+| **NO COMMANDS** orange | no commands – gamepad off, or Cockpit has switched its joystick forwarding off (move a stick or click the gamepad icon in Cockpit), or Cockpit is not running / has not sent a single command since the ROV started (shown after 3 s; before 2026-12-18 the tile stayed at "…" in this case) |
 | **z = 0 – DO NOT ARM** red | disarmed and the vertical axis reads 0 = **full thrust down**. Do not arm; check the joystick mapping in Cockpit. |
 
 **Arm button.** The label always comes from the state read from the vehicle, never from the
@@ -408,6 +408,13 @@ the display window; its log goes to `controller_bruecke.log` in the same folder.
   Pi stopped answering. The same test bench also runs the window in English and fails on any
   German word left on screen. The code was also reviewed twice for logic errors. These tests are not
   included in this repository because they use recorded data from the author's vehicle.
+- **Display window with the real vehicle (2026-12-18):** the window read the real ROV (disarmed,
+  Cockpit not running) on an off-screen display; tiles, details, network and the last ROV
+  message showed plausible values (battery 16.1 V, Pi 42 °C, no leak, both sonars present,
+  response time about 20 ms). The arm, shutdown and tool buttons were not used in this run.
+  It showed one display bug, fixed the same day: without any `MANUAL_CONTROL` from Cockpit the
+  CONTROL INPUT tile stayed at "…" instead of **NO COMMANDS** (arming was already refused in
+  that case). The test bench now models this case as the vehicle really answers.
 
 ## Files
 

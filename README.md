@@ -445,7 +445,7 @@ compares displayed (translated) labels.
 
 ## About
 
-Written with the help of an AI assistant (Claude by Anthropic) and used by the author on a real
+Built by [Kinimod9](https://github.com/Kinimod9) with the help of **Claude** (Anthropic) and used on a real
 vehicle (see [Tested with](#tested-with)). This repository was called `rov-steuerung`
 ("ROV control") until December 2026. Not affiliated with Blue Robotics, Microsoft, Amazon or the
 ArduPilot project; product names are only used to describe compatibility.

@@ -1,3 +1,7 @@
+<p align="right">
+  <a href="README.md"><img src="./assets/lang-en-active.svg" alt="English" width="88" height="26"></a>&nbsp;<a href="README.de.md"><img src="./assets/lang-de.svg" alt="Deutsch" width="92" height="26"></a>
+</p>
+
 <div align="center">
 
 <img src="./assets/banner.svg" alt="rov-anzeige — Topside panel for a BlueROV2 next to Blue Robotics Cockpit" width="100%">
